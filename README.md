@@ -2,7 +2,28 @@
 
 A fast, typo-tolerant Spotlight alternative for macOS, written entirely in [Blood](https://github.com/anomalyco/blood). It finds apps, files and System Settings, keeps a clipboard history, and holds your screenshots until you decide which to save. The window uses Liquid Glass.
 
-Needs macOS 26 or later.
+Needs macOS 26 or later on a Mac with Apple silicon (M1 or later).
+
+## Install
+
+Paste this in Terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/funyboi08/Blink/main/install.sh | sh
+```
+
+It downloads the latest release, checks the file, puts Blink in Applications and opens it. Run it again to update. It doesn't use `sudo` or change system settings; you can read [install.sh](install.sh) first.
+
+Or download `Blink.zip` from [Releases](https://github.com/funyboi08/Blink/releases/latest), open it and drag Blink to Applications. Blink isn't notarized by Apple, so macOS blocks it the first time you open it this way. To allow it, go to System Settings > Privacy & Security and click **Open Anyway**.
+
+**First steps**
+
+- Option+Space opens Blink. For Cmd+Space, first turn off "Show Spotlight search" in System Settings > Keyboard > Keyboard Shortcuts > Spotlight, then quit Blink (Cmd+Q) and open it again.
+- macOS asks before Blink can read your folders and clipboard. It may ask again after an update.
+- To start Blink at login: `/Applications/Blink.app/Contents/MacOS/blink --login on`
+- To send screenshots to Blink: `/Applications/Blink.app/Contents/MacOS/blink --screenshots on`. **Screenshots you don't save are deleted when the Mac restarts.**
+
+**Remove it:** run the last two commands with `off`, quit Blink, then delete it from Applications.
 
 ## Screenshots
 
@@ -158,6 +179,7 @@ Pehle chalta hua Blink band karo (Cmd+Q). Naya build daalne par macOS folders au
 - `shots.blood`: screenshots ka folder, chhoti photos, save aur safai
 - `native.blood`: Liquid Glass, clipboard, dictionary aur document index ke macOS calls
 - `main.blood`, `bundle.blood`: app chalana, `Blink.app` banana, login item
+- `install.sh`: Terminal se install aur update
 
 ## License
 
