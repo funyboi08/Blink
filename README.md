@@ -4,6 +4,30 @@ A fast, typo-tolerant Spotlight alternative for macOS, written entirely in [Bloo
 
 Needs macOS 26 or later.
 
+## Screenshots
+
+The files and clipboard items shown here are made-up examples.
+
+**Typos still work:** `safri` finds Safari.
+
+<img src="images/typo.png" width="700" alt="Typing safri in Blink shows Safari first">
+
+**System Settings and files together:** `wallpapr` finds the Wallpaper page first, then matching files.
+
+<img src="images/settings.png" width="700" alt="Typing wallpapr shows the Wallpaper settings page, a folder and two pictures">
+
+**Files:**
+
+<img src="images/files.png" width="700" alt="Typing invoice shows two PDFs and a Word document">
+
+**Calculator:**
+
+<img src="images/calculator.png" width="700" alt="Typing 15% of 200 shows 30">
+
+**Clipboard history and screenshots:** save the ones you want.
+
+<img src="images/clipboard.png" width="700" alt="Clipboard list with a link, a text and two screenshots with Save buttons">
+
 ## Why use it instead of Spotlight
 
 | | What Blink does |
