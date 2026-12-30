@@ -1,0 +1,25 @@
+namespace blink
+
+priv fn key_of(name: str) -> (str, str) {
+    let keys: Vec<u8> = []
+    let starts: Vec<u8> = []
+    let _ = push_key(name, mut keys, mut starts)
+    let marks: str = ""
+    for s in starts { marks.push(if s == 1u8 { "^" } else { "." }) }
+    (std.text.from_utf8(keys) ?? "?", move marks)
+}
+
+test "keys drop separators and mark every word start" {
+    assert key_of("Annual_Report 2024.PDF") == ("annualreport2024pdf", "^.....^.....^...^..")
+    assert key_of("myCoolFile") == ("mycoolfile", "^.^...^...")
+    assert key_of("HTTPServer.go") == ("httpservergo", "^...^.....^.")
+}
+
+test "paths are rebuilt from parents" {
+    let ix = blink.Index {}
+    let root = ix.add("/Users/a", NO_PARENT, .Folder, 0u32)
+    let docs = ix.add("Docs", root, .Folder, 0u32)
+    let f = ix.add("x.txt", docs, .File, 0u32)
+    assert std.text.from_utf8(ix.path(f))? == "/Users/a/Docs/x.txt"
+    assert ix.rows[f.to_u64()].depth == 2u8
+}

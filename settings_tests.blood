@@ -1,0 +1,127 @@
+namespace blink
+
+priv fn sample_panes() -> blink.Panes {
+    let p = blink.Panes {}
+    p.add(blink.Place { title: "Displays", page: "", link: "s:displays", icon: "/icons/displays" }, ["screen, brightness, resolution"])
+    p.add(blink.Place { title: "Night Shift options", page: "Displays", link: "s:displays?night", icon: "/icons/displays" }, ["night, warm, blue light"])
+    p.add(blink.Place { title: "Wallpaper", page: "", link: "s:wallpaper", icon: "/icons/wallpaper" }, ["background, desktop picture"])
+    p.add(blink.Place { title: "Time Machine", page: "", link: "s:time", icon: "/icons/time" }, ["backup"])
+    p.add(blink.Place { title: "Screen Time", page: "", link: "s:screentime", icon: "/icons/screentime" }, ["app limits"])
+    p.add(blink.Place { title: "Allow applications to access the camera", page: "Privacy & Security", link: "s:privacy?camera", icon: "/icons/privacy" }, ["camera, private"])
+    p
+}
+
+priv fn setup() -> blink.App needs { std.tasks.Tasks } {
+    let ix = blink.Index {}
+    let apps = ix.add("/Applications", NO_PARENT, .Folder, 0u32)
+    for n in ["Safari.app", "Time Machine.app", "Notes.app"] { let _ = ix.add(n, apps, .App, 0u32) }
+    let home = ix.add("/Users/me", NO_PARENT, .Folder, 0u32)
+    for n in ["display notes.txt", "camera list.txt", "camera.png", "camera old.png", "report.txt"] { let _ = ix.add(n, home, .File, 0u32) }
+    let a = blink.App { home: "/Users/me" }
+    a.take_index(move ix, 5_000_000_000)
+    a.take_panes(sample_panes(), false)
+    a
+}
+
+priv fn names(mut a: blink.App, q: str) -> Vec<str> needs { std.tasks.Tasks } {
+    a.field.set(q)
+    a.refresh(false)
+    let out: Vec<str> = []
+    for it in a.items { if !it.web { out.push(it.name.clone()) } }
+    out
+}
+
+test "pages of System Settings are found by name, short name, typo and search word" {
+    provide { std.tasks.PoolTasks } {
+        let a = setup()
+        for (q, want) in [
+            ("display", "Displays"), ("displays", "Displays"), ("Wallpaper", "Wallpaper"), ("wallpapers", "Wallpaper"), ("wall", "Wallpaper"), ("wllpr", "Wallpaper")
+            ("dsply", "Displays"), ("wallpapr", "Wallpaper"), ("brightness", "Displays"), ("background", "Wallpaper"), ("night shift", "Night Shift options"), ("backup", "Time Machine")
+        ] { assert names(mut a, q)[0] == want }
+        a.field.set("display")
+        a.refresh(false)
+        assert a.items[0].place == "System Settings" && a.items[0].icon == "/icons/displays"
+        a.update(.Open, 0)
+        assert !a.shown && a.asks[0] is .Open(p) && p == "s:displays"
+    }
+}
+
+test "an app of the same name comes before the page, and files keep their place before options" {
+    provide { std.tasks.PoolTasks } {
+        let a = setup()
+        let both = names(mut a, "time machine")
+        assert both.len() == 2 && a.items[0].kind is .App && a.items[1].icon == "/icons/time"
+        let cam = names(mut a, "camera")
+        assert cam.len() == 4 && cam[0] == "camera.png" && cam[1] != "Allow applications to access the camera"
+        assert cam[3] == "Allow applications to access the camera"
+        assert names(mut a, "report") == ["report.txt"]
+        assert names(mut a, "safari")[0] == "Safari"
+        // Revealing makes no sense for a page, so it opens.
+        let _ = names(mut a, "wallpaper")
+        a.update(.Reveal, 0)
+        assert a.asks[0] is .Open(p) && p == "s:wallpaper"
+    }
+}
+
+test "every page of this Mac's System Settings can be read" {
+    provide { Files, std.sys.Host, std.tasks.PoolTasks } {
+        let p = read_panes()
+        let pages: u64 = 0
+        let options: u64 = 0
+        for id in ["com.apple.Displays-Settings.extension", "com.apple.Wallpaper-Settings.extension", "com.apple.wifi-settings-extension", "com.apple.Sound-Settings.extension"] {
+            let found = false
+            for x in p.places { if x.link == "x-apple.systempreferences:$id" { found = x.page.is_empty() && !x.title.is_empty() } }
+            assert found
+        }
+        for x in p.places { if x.page.is_empty() { pages += 1; assert std.sys.Fs.exists(x.icon) ?? false } else { options += 1 } }
+        assert pages > 30 && options > 100
+    }
+}
+
+test "a sum comes first, and Enter copies its answer" {
+    provide { std.tasks.PoolTasks } {
+        let a = setup()
+        assert names(mut a, "12*12")[0] == "144"
+        a.look_ns = 1
+        a.look(2)
+        assert a.asks.len() == 0
+        a.update(.Open, 0)
+        assert a.asks[0] is .Copy(t) && t == "144"
+        assert !a.shown
+    }
+}
+
+test "a look inside files waits for a pause, and its results join the list" {
+    provide { std.tasks.PoolTasks } {
+        let a = setup()
+        let _ = names(mut a, "report")
+        a.look_ns = 100
+        a.look(50)
+        assert a.asks.len() == 0
+        a.look(150)
+        assert a.asks.len() == 1 && a.asks[0] is .Look(t) && t == "report"
+        a.look(200)
+        assert a.asks.len() == 1
+        // What was found by name isn't listed twice.
+        a.take_found("report", ["/Users/me/report.txt", "/Users/me/tax/2025.pdf"], "")
+        assert a.items.len() == 3 && a.items[1].name == "2025.pdf"
+        assert a.items[1].place == "Contains \"report\"  \u{B7}  ~/tax"
+        // An answer to an older question is dropped.
+        a.take_found("repor", ["/Users/me/x.pdf"], "")
+        assert a.items.len() == 3
+        assert names(mut a, "reports").len() < 3
+    }
+}
+
+test "asking for a meaning shows the dictionary first" {
+    assert asked_word("define Report") == "report" && asked_word("meaning of tea ") == "tea" && asked_word("tea meaning") == "tea"
+    assert asked_word("defined") == "" && asked_word("define ") == "" && asked_word("report") == ""
+    provide { std.tasks.PoolTasks } {
+        let a = setup()
+        let _ = names(mut a, "define tea")
+        a.take_found("define tea", [], "tea | ti\u{2D0} | noun a hot drink")
+        assert a.selected == 0 && a.items[0].name == "tea | ti\u{2D0}" && a.items[0].place == "noun a hot drink"
+        a.update(.Open, 0)
+        assert a.asks[0] is .Open(p) && p == "dict://tea"
+    }
+}

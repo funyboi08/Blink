@@ -1,0 +1,162 @@
+/// Screenshots. macOS saves them into a folder of Blink's own instead of Downloads. They stay in
+/// the clipboard history until the Mac restarts, unless you save one.
+namespace blink
+
+/// The longest side of the small pictures in the list, in pixels.
+priv const THUMB: u64 = 160
+
+/// One picture in the folder and when it was taken, in Unix seconds.
+@derive(Eq, Show)
+pub struct Shot { pub path: str, pub at: u32 }
+
+/// Straight RGBA, top row first.
+pub struct Picture { pub rgba: Vec<u8>, pub w: u64, pub h: u64 }
+
+pub fn cache_folder(home: str) -> str { "$home/Library/Caches/local.blink.finder" }
+pub fn shots_folder(home: str) -> str { "${cache_folder(home)}/Screenshots" }
+
+priv fn is_picture(name: str) -> bool {
+    // macOS writes to a hidden name first and renames when it's done.
+    if name.starts_with(".") { return false }
+    for e in [".png", ".jpg", ".jpeg", ".heic", ".tiff"] { if name.ends_with(e) { return true } }
+    false
+}
+
+/// The file's name without its folder and ending.
+pub fn stem(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' { from = i + 1; to = path.len }
+        if bytes[i] == '.' && i > from { to = i }
+    }
+    path[from..to].clone()
+}
+
+/// Every picture in `folder`, newest first. Makes the folder when it's missing, because macOS
+/// can't save a screenshot without it.
+pub fn list_shots(folder: str) -> Vec<blink.Shot> needs { std.sys.Fs } {
+    let out: Vec<blink.Shot> = []
+    let names = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => return out }
+            return out
+        }
+    }
+    for n in names {
+        if n.kind != .File || !is_picture(n.name) { continue }
+        let path = "$folder/${n.name}"
+        let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if s.len == 0 { continue }
+        out.push(blink.Shot { path: move path, at: std.num.clamp(s.modified.ns / 1_000_000_000, 0, 0xFFFF_FFFF).to_u32() })
+    }
+    out.sort_by { a, b => b.at.cmp(a.at) }
+    out
+}
+
+/// When the Mac started, from what `sysctl kern.boottime` prints, or 0.
+pub fn boot_time(text: str) -> u32 {
+    let at = text.find("sec = ") catch { std.NotFound { .. } => return 0u32 }
+    let n: u64 = 0
+    let bytes: [u8] = text
+    for i in at + 6..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' || n > 0xFFFF_FFFF { break }
+        n = n * 10 + (bytes[i] - '0').to_u64()
+    }
+    if n > 0xFFFF_FFFF { 0u32 } else { n.to_u32() }
+}
+
+/// Deletes the pictures taken before the Mac last started. The spare minute is for clocks that
+/// were set in between; when the start is unknown, everything stays.
+pub fn clear_old_shots(folder: str, boot: u32) needs { std.sys.Fs } {
+    for s in list_shots(folder) {
+        if s.at + 60u32 < boot { std.sys.Fs.remove(s.path) catch { std.sys.IoError { .. } => continue } }
+    }
+}
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | b[i + 1].to_u64() << 8 }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | u16_at(b, i + 2) << 16 }
+
+/// Reads the plain 24 and 32 bit BMP files that `sips` writes.
+pub fn read_bmp(b: [u8]) -> Option<blink.Picture> {
+    if b.len() < 54 || b[0] != 'B' || b[1] != 'M' { return .None }
+    let start = u32_at(b, 10)
+    let w = u32_at(b, 18)
+    let tall = u32_at(b, 22)
+    // A negative height means the top row comes first.
+    let down = tall > 0x7FFF_FFFF
+    let h = if down { 0x1_0000_0000 - tall } else { tall }
+    let bytes = u16_at(b, 28) / 8
+    let clear = bytes == 4 && u32_at(b, 30) != 0
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || (bytes != 3 && bytes != 4) { return .None }
+    let stride = (w * bytes + 3) / 4 * 4
+    if start + stride * h > b.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        let row = start + stride * (if down { y } else { h - 1 - y })
+        for x in 0..w {
+            let p = row + x * bytes
+            out.push(b[p + 2])
+            out.push(b[p + 1])
+            out.push(b[p])
+            out.push(if clear { b[p + 3] } else { 255u8 })
+        }
+    }
+    .Some(blink.Picture { rgba: move out, w, h })
+}
+
+/// The number after `label` in what `sips -g` prints.
+priv fn number_after(text: str, label: str) -> u32 {
+    let at = text.find(label) catch { std.NotFound { .. } => return 0u32 }
+    let n: u32 = 0u32
+    let bytes: [u8] = text
+    for i in at + label.len..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' || n > 1_000_000u32 { break }
+        n = n * 10u32 + (bytes[i] - '0').to_u32()
+    }
+    n
+}
+
+/// A small version of the picture at `path`, and the full one's width and height.
+pub fn make_thumb(path: str, cache: str) -> Option<(blink.Picture, u32, u32)> needs { std.sys.Fs, std.sys.Process } {
+    let small = "$cache/thumb.bmp"
+    let shrink = std.sys.command("/usr/bin/sips")
+    for a in ["-m", "/System/Library/ColorSync/Profiles/sRGB Profile.icc", "-Z", "$THUMB", "-s", "format", "bmp", path.clone(), "--out", small.clone()] { shrink.args.push(a.clone()) }
+    let ask = std.sys.command("/usr/bin/sips")
+    for a in ["-g", "pixelWidth", "-g", "pixelHeight", path.clone()] { ask.args.push(a.clone()) }
+    try {
+        if std.sys.Process.run_status(shrink)?.status != .Code(0) { return .None }
+        let bytes = std.sys.Fs.read(small)?
+        std.sys.Fs.remove(small)?
+        let size = std.sys.Process.run_status(ask)?.stdout
+        let .Some(p) = read_bmp(bytes) else { return .None }
+        .Some((move p, number_after(size, "pixelWidth: "), number_after(size, "pixelHeight: ")))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Copies the picture into `folder` under its own name, or "name 2" and so on when that's taken.
+/// Never replaces a file. Returns whether it worked.
+pub fn save_shot(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let name = stem(path)
+    let ending = path[(path.rfind(".") ?? path.len)..path.len]
+    for n in 1..1000u64 {
+        let to = if n == 1 { "$folder/$name$ending" } else { "$folder/$name $n$ending" }
+        let taken = false
+        let _ = std.sys.Fs.copy_file_with(path, to, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+            std.sys.IoError { kind, .. } => { if kind != .Exists { return false }; taken = true; 0u64 }
+        }
+        if !taken { return true }
+    }
+    false
+}
+
+/// Tells macOS where to save screenshots: Blink's folder, or Downloads again. Recordings stay as
+/// they were.
+pub fn set_screenshots(on: bool, home: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let folder = shots_folder(home)
+    if on { std.sys.Fs.make_dir_all(folder)? }
+    let c = std.sys.command("/usr/bin/defaults")
+    for a in ["write", "com.apple.screencapture", "location-screenshot", if on { folder } else { "$home/Downloads" }] { c.args.push(a.clone()) }
+    std.sys.Process.run_status(c)?.status == .Code(0)
+}

@@ -1,0 +1,52 @@
+namespace blink
+
+/// Runs the animation to its end; it must reach one within two seconds.
+priv fn settle(mut a: blink.App) {
+    for _i in 0..240u64 { if !a.step(0.00833) { return } }
+    assert false
+}
+
+test "springs arrive, overshoot only when they should, and survive slow frames" {
+    for bounce in [0.0f32, 0.24, 0.3] {
+        for frame in [0.004f32, 0.00833, 0.0167, 0.09, 3.0] {
+            let s = blink.Spring.at(0.0, 0.38, bounce)
+            s.to = 100.0
+            let top: f32 = 0.0
+            for _i in 0..600u64 { s.step(frame, 0.2); top = std.num.max(top, s.x) }
+            assert s.is_still() && s.x == 100.0
+            assert top < 125.0
+            if bounce == 0.0 { assert top < 100.5 }
+            if bounce > 0.0 && frame < 0.02 { assert top > 100.5 }
+        }
+    }
+}
+
+test "the button stays out while idle and melts into the bar while searching" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.show(0)
+        a.origin = .Some(ui.app.Point { x: 0.0, y: 0.0 })
+        settle(mut a)
+        let bar = a.bar_rect()
+        assert a.button_rect().x == bar.x + bar.w + BUTTON_GAP
+        assert a.button_rect().x + BAR_H < WIN_W
+        type_in(mut a, "report")
+        settle(mut a)
+        assert a.button_rect().x < bar.x + bar.w - BAR_H / 2.0
+        assert a.bar_rect().h == BAR_H + PAD + 8.0 * ROW_H
+        assert MARGIN + a.bar_rect().h < WIN_H
+        a.hide()
+        assert a.on_screen()
+        settle(mut a)
+        assert !a.on_screen()
+    }
+}
+
+test "with Reduce motion on, nothing moves gradually" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.calm = true
+        a.show(0)
+        assert a.alpha() == 1.0 && !a.step(0.008)
+    }
+}

@@ -1,0 +1,38 @@
+/// The window's movement: a few springs, stepped once per frame, that everything on screen and
+/// the glass behind it follow together.
+namespace blink
+
+/// A value pulled towards `to`. `period` is how long it takes in seconds; `bounce` 0 never overshoots.
+@derive(Copy)
+pub struct Spring {
+    pub x: f32
+    pub v: f32 = 0.0
+    pub to: f32
+    pub period: f32 = 0.35
+    pub bounce: f32 = 0.0
+}
+
+pub fn Spring.at(x: f32, period: f32, bounce: f32) -> blink.Spring { blink.Spring { x, to: x, period, bounce } }
+
+pub fn Spring.snap(mut s: blink.Spring) { s.x = s.to; s.v = 0.0 }
+
+pub fn Spring.is_still(s: blink.Spring) -> bool { s.x == s.to && s.v == 0.0 }
+
+/// Moves `seconds` ahead in small steps, so a slow frame can't make it unstable. `near` is the
+/// distance that no longer shows.
+pub fn Spring.step(mut s: blink.Spring, seconds: f32, near: f32) {
+    if s.is_still() { return }
+    let w = 6.2831855 / s.period
+    let drag = 2.0 * (1.0 - s.bounce) * w
+    let left = std.num.clamp(seconds, 0.0, 0.1)
+    while left > 0.0 {
+        let dt = std.num.min(left, 0.002)
+        s.v += (w * w * (s.to - s.x) - drag * s.v) * dt
+        s.x += s.v * dt
+        left -= dt
+    }
+    if std.f32.abs(s.to - s.x) < near && std.f32.abs(s.v) < near * 20.0 { s.snap() }
+}
+
+@derive(Copy, Show)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }

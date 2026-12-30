@@ -1,0 +1,118 @@
+namespace blink
+
+priv fn sample_app() -> blink.App needs { std.tasks.Tasks } {
+    let ix = blink.Index {}
+    let apps = ix.add("/Applications", NO_PARENT, .Folder, 0u32)
+    let _ = ix.add("Safari.app", apps, .App, 0u32)
+    let home = ix.add("/Users/me", NO_PARENT, .Folder, 0u32)
+    let docs = ix.add("Documents", home, .Folder, 0u32)
+    for i in 0..20u64 { let _ = ix.add("report ${i}.txt", docs, .File, 0u32) }
+    let a = blink.App { home: "/Users/me" }
+    a.take_index(move ix, 5_000_000_000)
+    a
+}
+
+priv fn type_in(mut a: blink.App, q: str) needs { std.tasks.Tasks } {
+    a.field.set(q)
+    a.refresh(false)
+}
+
+test "opening asks for the right path and hides the window" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        type_in(mut a, "safri")
+        assert a.items.len() == 2 && a.items[1].web
+        assert a.items[0].name == "Safari"
+        assert a.items[0].place == "/Applications"
+        a.update(.Open, 0)
+        assert !a.shown
+        assert a.asks.len() == 1
+        assert a.asks[0] is .Open(p) && p == "/Applications/Safari.app"
+    }
+}
+
+test "arrow keys stay inside the list and scroll it" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        type_in(mut a, "report")
+        assert a.items.len() == 21 && a.items[VISIBLE - 1].web
+        a.update(.Up, 0)
+        assert a.selected == 0
+        for _i in 0..50u64 { a.update(.Down, 0) }
+        assert a.selected == 20 && a.first == 21 - VISIBLE
+        for _i in 0..50u64 { a.update(.Up, 0) }
+        assert a.selected == 0 && a.first == 0
+    }
+}
+
+test "keys do nothing when there are no results" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        type_in(mut a, "   ")
+        a.update(.Web, 0)
+        a.update(.Down, 0)
+        a.update(.Open, 0)
+        a.update(.Reveal, 0)
+        a.update(.Pick(3), 0)
+        assert a.asks.len() == 0 && a.shown
+    }
+}
+
+test "a rescan keeps the selected file selected" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        type_in(mut a, "report")
+        for _i in 0..5u64 { a.update(.Down, 0) }
+        let path = a.items[a.selected].path.clone()
+        let again = sample_app()
+        a.take_index(move again.index, 9_000_000_000)
+        assert a.items[a.selected].path == path
+    }
+}
+
+test "summoning rescans only when the last scan is old, and losing focus hides" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.update(.Hide, 0)
+        a.update(.Toggle, 6_000_000_000)
+        assert a.shown && a.asks.len() == 0
+        a.update(.Focus(false), 0)
+        assert a.shown
+        a.update(.Focus(true), 6_100_000_000)
+        a.update(.Focus(false), 6_200_000_000)
+        assert a.shown
+        a.update(.Focus(true), 8_000_000_000)
+        a.update(.Focus(false), 9_000_000_000)
+        assert !a.shown
+        a.update(.Toggle, 60_000_000_000)
+        assert a.shown && a.scanning && a.asks.len() == 1
+        a.update(.Toggle, 61_000_000_000)
+        assert !a.shown
+    }
+}
+
+test "home is shown as ~" {
+    assert short_path("/Users/me/Documents", "/Users/me") == "~/Documents"
+    assert short_path("/Users/me", "/Users/me") == "~"
+    assert short_path("/Users/mega", "/Users/me") == "/Users/mega"
+}
+
+test "with no file to show, Enter searches the web, and Cmd+B always does" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        type_in(mut a, " qzxwvk & 50% caf\u{E9}? ")
+        assert a.items.len() == 1 && a.items[0].web
+        a.update(.Open, 0)
+        let want = "https://www.google.com/search?q=qzxwvk%20%26%2050%25%20caf%C3%A9%3F"
+        assert !a.shown && a.asks[0] is .Open(p) && p == want
+        type_in(mut a, "safari")
+        a.update(.Web, 0)
+        assert a.asks[1] is .Open(p) && p == "https://www.google.com/search?q=safari"
+        // A rescan keeps the web row selected.
+        type_in(mut a, "report")
+        for _i in 0..7u64 { a.update(.Down, 0) }
+        assert a.items[a.selected].web
+        a.refresh(true)
+        assert a.items[a.selected].web
+    }
+}

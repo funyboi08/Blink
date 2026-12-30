@@ -1,0 +1,178 @@
+/// System Settings, found by name: every page, and the options on them, with the search words macOS
+/// itself ships for them.
+namespace blink
+
+/// Somewhere in System Settings.
+pub struct Place {
+    pub title: str
+    /// The page an option is on; empty for a page itself.
+    pub page: str
+    pub link: str
+    /// The file whose icon it shows.
+    pub icon: str
+}
+
+pub struct Panes {
+    pub index: blink.Index = blink.Index {}
+    pub places: Vec<blink.Place> = []
+    /// For each row of `index`, its place. Search words have rows of their own.
+    pub of: Vec<u32> = []
+}
+
+/// What a search found.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub place: u32, pub how: blink.Way }
+
+/// How a place was found, best first.
+@derive(Copy, Eq, Ord, Show)
+pub enum Way {
+    /// A page whose whole name was typed, give or take an "s".
+    Page
+    /// A page whose name starts that way.
+    PageStart
+    /// A page by one of its search words, typed whole: "brightness" for Displays.
+    PageWord
+    /// An option whose whole name was typed.
+    Named
+    /// A page by its short name or with typos.
+    PageLike
+    /// An option by the start of its name.
+    Option
+    /// By a search word, or by a later word of an option's name.
+    Word
+}
+
+pub const PANES: str = "/System/Library/ExtensionKit/Extensions"
+priv const SETTINGS_APP: str = "/System/Applications/System Settings.app"
+priv const LINK: str = "x-apple.systempreferences:"
+
+/// Pages for things most Macs don't have, or whose link opens nothing.
+priv const LEFT_OUT: [str; 10] = [
+    "com.apple.FollowUpSettings.FollowUpSettingsExtension", "com.apple.HeadphoneSettings", "com.apple.ClassKit-Settings.extension"
+    "com.apple.Classroom-Settings.extension", "com.apple.CD-DVD-Settings.extension", "com.apple.Touch-Settings.extension"
+    "com.apple.Home.PrivacySettingsExtension", "com.apple.Family-Settings.extension"
+    "com.apple.Game-Controller-Settings.extension", "com.apple.SecurityImprovements-Settings.extension"
+]
+
+/// More words for pages that come with few or none.
+priv const WORDS: [(str, str); 22] = [
+    ("com.apple.Wallpaper-Settings.extension", "background, desktop picture, desktop background, screen saver, screensaver")
+    ("com.apple.Desktop-Settings.extension", "dock size, hide dock, hot corners, stage manager, mission control, widgets, default browser, window tiling")
+    ("com.apple.wifi-settings-extension", "wifi, internet, wireless, hotspot, wlan")
+    ("com.apple.BluetoothSettings", "airpods, headphones, pair, wireless")
+    ("com.apple.Battery-Settings.extension", "power, energy, low power mode, charging, battery health, sleep")
+    ("com.apple.Displays-Settings.extension", "screen, brightness, resolution, monitor, external display, scaling")
+    ("com.apple.Sound-Settings.extension", "volume, audio, speaker, microphone")
+    ("com.apple.Focus-Settings.extension", "do not disturb, dnd, silence notifications")
+    ("com.apple.Notifications-Settings.extension", "alerts, banners, badges")
+    ("com.apple.Mouse-Settings.extension", "pointer speed, tracking speed, scroll direction, natural scrolling, right click")
+    ("com.apple.Trackpad-Settings.extension", "tap to click, gestures, natural scrolling, scroll direction, tracking speed, three finger")
+    ("com.apple.Keyboard-Settings.extension", "shortcuts, key repeat, input source, dictation, autocorrect")
+    ("com.apple.Software-Update-Settings.extension", "macos update, upgrade, updates, beta")
+    ("com.apple.settings.Storage", "disk space, free space, clean up")
+    ("com.apple.Time-Machine-Settings.extension", "backup, back up")
+    ("com.apple.ControlCenter-Settings.extension", "control center, menubar, clock, battery percentage")
+    ("com.apple.Localization-Settings.extension", "preferred language, date format, temperature, currency, first day of week, translate")
+    ("com.apple.Internet-Accounts-Settings.extension", "mail account, google account, exchange, gmail")
+    ("com.apple.Touch-ID-Settings.extension", "fingerprint, change password, login password")
+    ("com.apple.Appearance-Settings.extension", "dark mode, light mode, accent color, theme, liquid glass")
+    ("com.apple.Screen-Time-Settings.extension", "app limits, downtime, parental controls")
+    ("com.apple.Lock-Screen-Settings.extension", "screen timeout, require password, turn display off")
+]
+
+/// Adds a place, with its search words separated by commas.
+pub fn Panes.add(mut p: blink.Panes, move place: blink.Place, words: [str]) {
+    if p.index.len() == 0 { let _ = p.index.add("settings", NO_PARENT, .Folder, 0u32); p.of.push(0u32) }
+    let at = p.places.len().to_u32()
+    // Pages go by short names and forgive typos the way apps do.
+    if place.page.is_empty() { let _ = p.index.add("${place.title}.app", 0u32, .App, 0u32) } else { let _ = p.index.add(place.title, 0u32, .Folder, 0u32) }
+    p.places.push(move place)
+    p.of.push(at)
+    for list in words {
+        for w in list.split(",") {
+            let word = w.trim()
+            if word.is_empty() { continue }
+            let _ = p.index.add(word, 0u32, .File, 0u32)
+            p.of.push(at)
+        }
+    }
+}
+
+priv fn starts_with(key: [u8], with: [u8]) -> bool { key.len() >= with.len() && std.bytes.eq(key[0..with.len()], with) }
+
+/// Whether `typed` is the whole of `key`, give or take an "s" at the end.
+pub fn is_same_name(key: [u8], typed: [u8]) -> bool {
+    if key.len() == typed.len() { return std.bytes.eq(key, typed) }
+    if key.len() > typed.len() { return key.len() == typed.len() + 1 && key[typed.len()] == 's' && starts_with(key, typed) }
+    typed.len() == key.len() + 1 && typed[key.len()] == 's' && starts_with(typed, key)
+}
+
+/// The key of row `i`, as `push_key` made it.
+pub fn row_key(ix: blink.Index, i: u32) -> [u8] from { ix } {
+    let r = ix.rows[i.to_u64()]
+    ix.keys.view_of()[r.key_off.to_u64()..(r.key_off + r.key_len).to_u64()]
+}
+
+/// What `text` may mean in System Settings, best first, each place once.
+pub fn Panes.find(p: blink.Panes, text: str) -> Vec<blink.Spot> needs { std.tasks.Tasks } {
+    let out: Vec<blink.Spot> = []
+    if p.places.len() == 0 { return out }
+    let typed: Vec<u8> = []
+    let starts: Vec<u8> = []
+    let _ = push_key(text, mut typed, mut starts)
+    if typed.len() < 2 { return out }
+    let first: Vec<u8> = []
+    for i in 0..typed.len() { if i > 0 && starts[i] == 1u8 { break }; first.push(typed[i]) }
+    for h in search(p.index, text, 60, 0u32) {
+        let key = row_key(p.index, h.row)
+        let how: blink.Way = match p.index.rows[h.row.to_u64()].kind {
+            .App => if is_same_name(key, typed) { .Page }
+                else if h.fit is .Sure && h.typos == 0 { .PageStart }
+                // A short name starts with the same letter; otherwise too many would do.
+                else if key[0] == typed[0] || typed.len() > 4 { .PageLike } else { continue }
+            .Folder => if h.fit != .Sure || h.typos > 0 { continue } else if key.len() == typed.len() { .Named }
+                else if starts_with(key, first) { .Option } else { .Word }
+            // Three letters are the start of too many words.
+            .File => if h.fit != .Sure || h.typos > 0 || (typed.len() < 4 && key.len() != typed.len()) { continue }
+                else if key.len() == typed.len() && p.places[p.of[h.row.to_u64()].to_u64()].page.is_empty() { .PageWord } else { .Word }
+        }
+        let place = p.of[h.row.to_u64()]
+        let known = false
+        for i in 0..out.len() { if out[i].place == place { known = true; if how < out[i].how { out[i].how = how } } }
+        if !known { out.push(blink.Spot { place, how }) }
+    }
+    out.sort_by { a, b => a.how.cmp(b.how) }
+    out
+}
+
+/// The page's name as people type it. macOS writes "Wi-Fi" with a hyphen of its own.
+priv fn plain(name: str) -> str { name.replace("\u{2011}", "-").replace("\u{A0}", " ") }
+
+/// Reads every page macOS has, in the user's language.
+pub fn read_panes() -> blink.Panes needs { std.sys.Fs, Files } {
+    let p = blink.Panes {}
+    let entries = std.sys.Fs.list(PANES) catch { std.sys.IoError { .. } => return p }
+    for e in entries {
+        if !e.name.ends_with(".appex") { continue }
+        let path = "$PANES/${e.name}"
+        let .Some(pane) = read_pane(path) else { continue }
+        let left_out = false
+        for id in LEFT_OUT { if id == pane.id { left_out = true } }
+        if left_out || pane.name.is_empty() { continue }
+        let battery = pane.id == "com.apple.Battery-Settings.extension"
+        let name = if battery { "Battery" } else { plain(pane.name) }
+        let icon = if battery { SETTINGS_APP } else { path.clone() }
+        let more: Vec<str> = []
+        for (id, words) in WORDS { if id == pane.id { more.push(words.clone()) } }
+        // An option called the same as its page would only list it twice.
+        for o in pane.options { if plain(o.title) == name { more.push(o.words.clone()) } }
+        p.add(blink.Place { title: name.clone(), page: "", link: "$LINK${pane.id}", icon: icon.clone() }, more)
+        for i in 0..pane.options.len() {
+            let o = pane.options[i]
+            let listed = plain(o.title) == name
+            for j in 0..i { if pane.options[j].title == o.title { listed = true } }
+            if !listed { p.add(blink.Place { title: plain(o.title), page: name.clone(), link: "$LINK${pane.id}?${o.anchor}", icon: icon.clone() }, [o.words.clone()]) }
+        }
+    }
+    p
+}

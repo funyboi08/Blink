@@ -1,0 +1,348 @@
+/// The few macOS calls Blink makes itself: Liquid Glass shapes that melt into each other, and
+/// looking at the clipboard without reading it.
+namespace blink
+
+/// Any Objective-C object.
+@repr(transparent) @derive(Copy)
+pub struct Obj { priv raw: u64 }
+
+/// AppKit's `NSRect`.
+@repr(C) @derive(Copy)
+pub struct Frame { x: f64, y: f64, w: f64, h: f64 }
+
+priv fn Frame.new(x: f64, y: f64, w: f64, h: f64) -> Frame { Frame { x, y, w, h } }
+
+pub extern service Cocoa {
+    @objc_class("NSApplication")
+    fn application_class() -> Obj;
+    @objc_class("NSView")
+    fn view_class() -> Obj;
+    @objc_class("NSColor")
+    fn color_class() -> Obj;
+    @objc_class("NSString")
+    fn string_class() -> Obj;
+    @objc_class("NSPasteboard")
+    fn pasteboard_class() -> Obj;
+    @objc_class("NSGlassEffectView")
+    fn glass_class() -> Obj;
+    @objc_class("NSGlassEffectContainerView")
+    fn container_class() -> Obj;
+
+    @objc("sharedApplication")
+    fn shared_application(c: Obj) -> Obj;
+    @objc("windows")
+    fn windows(app: Obj) -> Obj;
+    @objc("firstObject")
+    fn first_object(list: Obj) -> Option<Obj>;
+    @objc("contentView")
+    fn content_view(window: Obj) -> Option<Obj>;
+    @objc("invalidateShadow")
+    fn invalidate_shadow(window: Obj);
+    @objc("setHasShadow:")
+    fn set_has_shadow(window: Obj, on: bool);
+
+    @objc("alloc")
+    fn alloc(c: Obj) -> Obj;
+    @objc("initWithFrame:")
+    fn init_with_frame(view: Obj, move frame: Frame) -> Obj;
+    @objc("setFrame:")
+    fn set_frame(view: Obj, move frame: Frame);
+    @objc("setAlphaValue:")
+    fn set_alpha(view: Obj, alpha: f64);
+    @objc("setHidden:")
+    fn set_hidden(view: Obj, on: bool);
+    @objc("addSubview:")
+    fn add_subview(view: Obj, child: Obj);
+    @objc("addSubview:positioned:relativeTo:")
+    fn insert_subview(view: Obj, child: Obj, position: i64, other: Option<Obj>);
+    @objc("setContentView:")
+    fn set_content_view(view: Obj, content: Obj);
+    @objc("setSpacing:")
+    fn set_spacing(container: Obj, pt: f64);
+    @objc("setCornerRadius:")
+    fn set_corner_radius(glass: Obj, pt: f64);
+    @objc("setTintColor:")
+    fn set_tint(glass: Obj, color: Obj);
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    fn srgb(c: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj;
+
+    @objc("generalPasteboard")
+    fn general_pasteboard(c: Obj) -> Obj;
+    @objc("changeCount")
+    fn change_count(board: Obj) -> i64;
+    @objc("accessBehavior")
+    fn access_behavior(board: Obj) -> i64;
+    @objc("types")
+    fn types(board: Obj) -> Option<Obj>;
+    @objc("containsObject:")
+    fn contains(list: Obj, item: Obj) -> bool;
+    @objc_class("NSData")
+    fn data_class() -> Obj;
+    @objc("dataWithContentsOfFile:")
+    fn data_from_file(c: Obj, path: Obj) -> Option<Obj>;
+    @objc("writeToFile:atomically:")
+    fn write_to_file(data: Obj, path: Obj, whole: bool) -> bool;
+    @objc("dataForType:")
+    fn data_for_type(board: Obj, kind: Obj) -> Option<Obj>;
+    @objc("setData:forType:")
+    fn set_data(board: Obj, data: Obj, kind: Obj) -> bool;
+    @objc("clearContents")
+    fn clear_contents(board: Obj) -> i64;
+    /// What macOS hands out between these two is freed by the second.
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
+    @objc("stringWithUTF8String:")
+    fn string_from(c: Obj, s: std.ffi.CStr) -> Obj;
+}
+
+/// What the background task may call: none of it draws or touches the window, and macOS allows it
+/// on any thread.
+shareable extern service Files {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
+    @objc_class("NSString")
+    fn string_class() -> Obj;
+    @objc("stringWithUTF8String:")
+    fn string_from(c: Obj, s: std.ffi.CStr) -> Obj;
+    @objc("UTF8String")
+    fn utf8(s: Obj) -> Option<std.ffi.CStr>;
+
+    @objc_class("NSBundle")
+    fn bundle_class() -> Obj;
+    @objc("bundleWithPath:")
+    fn bundle_at(c: Obj, path: Obj) -> Option<Obj>;
+    @objc("bundleIdentifier")
+    fn bundle_id(b: Obj) -> Option<Obj>;
+    @objc("objectForInfoDictionaryKey:")
+    fn info(b: Obj, key: Obj) -> Option<Obj>;
+    @objc("pathsForResourcesOfType:inDirectory:")
+    fn resources(b: Obj, kind: Obj, folder: Option<Obj>) -> Obj;
+    @objc_class("NSDictionary")
+    fn dictionary_class() -> Obj;
+    @objc("dictionaryWithContentsOfFile:")
+    fn dictionary_from_file(c: Obj, path: Obj) -> Option<Obj>;
+    @objc("objectForKey:")
+    fn value(d: Obj, key: Obj) -> Option<Obj>;
+    @objc("allKeys")
+    fn keys(d: Obj) -> Obj;
+    @objc("count")
+    fn count(list: Obj) -> u64;
+    @objc("objectAtIndex:")
+    fn at(list: Obj, i: u64) -> Obj;
+    @objc_class("NSArray")
+    fn array_class() -> Obj;
+    @objc("arrayWithObject:")
+    fn array_of(c: Obj, item: Obj) -> Obj;
+
+    /// The dictionary's entry for a word, as plain text.
+    fn define(book: Option<Obj>, text: Obj, move span: Span) -> Option<Obj> = "DCSCopyTextDefinition";
+    /// macOS's own index of what's inside files.
+    fn query_new(alloc: Option<Obj>, words: Obj, values: Option<Obj>, sorting: Option<Obj>) -> Option<Obj> = "MDQueryCreate";
+    fn query_within(q: Obj, folders: Obj, options: u32) = "MDQuerySetSearchScope";
+    fn query_run(q: Obj, options: u64) -> u8 = "MDQueryExecute";
+    fn query_count(q: Obj) -> i64 = "MDQueryGetResultCount";
+    fn query_result(q: Obj, i: i64) -> Option<Obj> = "MDQueryGetResultAtIndex";
+    fn item_value(item: Obj, name: Obj) -> Option<Obj> = "MDItemCopyAttribute";
+    fn release(o: Obj) = "CFRelease";
+}
+
+/// Core Foundation's `CFRange`.
+@repr(C) @derive(Copy)
+pub struct Span { from: i64, len: i64 }
+
+/// An `NSString` as text; nothing when there is none.
+priv fn read_text(o: Option<Obj>) -> str needs { Files } {
+    let .Some(s) = o else { return "" }
+    let .Some(c) = Files.utf8(s) else { return "" }
+    c.to_str() ?? ""
+}
+
+/// An `NSString`, freed with the pool that's open.
+priv fn make_text(s: str) -> Option<Obj> needs { Files } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => return .None }
+        .Some(Files.string_from(Files.string_class(), c))
+    }
+}
+
+/// One page of System Settings, as its own files describe it.
+pub struct Pane { pub id: str, pub name: str, pub options: Vec<blink.PaneOption> }
+pub struct PaneOption { pub title: str, pub words: str, pub anchor: str }
+
+/// `.None` when the extension at `path` isn't a page of System Settings.
+pub fn read_pane(path: str) -> Option<blink.Pane> needs { Files } {
+    let pool = Files.pool_push()
+    defer Files.pool_pop(pool)
+    let s = Files.string_class()
+    let .Some(p) = make_text(path) else { return .None }
+    let .Some(b) = Files.bundle_at(Files.bundle_class(), p) else { return .None }
+    let .Some(about) = Files.info(b, Files.string_from(s, c"EXAppExtensionAttributes")) else { return .None }
+    if read_text(Files.value(about, Files.string_from(s, c"EXExtensionPointIdentifier"))) != "com.apple.Settings.extension.ui" { return .None }
+    let out = blink.Pane {
+        id: read_text(Files.bundle_id(b)), name: read_text(Files.info(b, Files.string_from(s, c"CFBundleDisplayName"))), options: []
+    }
+    let files = Files.resources(b, Files.string_from(s, c"searchTerms"), .None)
+    for f in 0..Files.count(files) {
+        let .Some(groups) = Files.dictionary_from_file(Files.dictionary_class(), Files.at(files, f)) else { continue }
+        let anchors = Files.keys(groups)
+        for g in 0..Files.count(anchors) {
+            let anchor = Files.at(anchors, g)
+            let .Some(group) = Files.value(groups, anchor) else { continue }
+            let .Some(entries) = Files.value(group, Files.string_from(s, c"localizableStrings")) else { continue }
+            for i in 0..Files.count(entries) {
+                let entry = Files.at(entries, i)
+                let title = read_text(Files.value(entry, Files.string_from(s, c"title")))
+                if title.trim().is_empty() { continue }
+                out.options.push(blink.PaneOption {
+                    title: move title, words: read_text(Files.value(entry, Files.string_from(s, c"index"))), anchor: read_text(.Some(anchor))
+                })
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// What the Mac's dictionary says about `word`, or nothing.
+pub fn look_up(word: str) -> str needs { Files } {
+    let pool = Files.pool_push()
+    defer Files.pool_pop(pool)
+    let .Some(text) = make_text(word) else { return "" }
+    let n: i64 = 0
+    // Core Foundation counts in 16-bit units; only plain words are looked up, so letters will do.
+    for _c in std.bytes.of_str(word) { n += 1 }
+    let .Some(entry) = Files.define(.None, text, Span { from: 0, len: n }) else { return "" }
+    let out = read_text(.Some(entry))
+    Files.release(entry)
+    out
+}
+
+/// Files in `folder` that `query`, in macOS's own query language, fits: the `limit` changed last,
+/// newest first.
+pub fn ask_index(query: str, folder: str, limit: i64) -> Vec<str> needs { Files } {
+    let out: Vec<str> = []
+    let pool = Files.pool_push()
+    defer Files.pool_pop(pool)
+    let .Some(text) = make_text(query) else { return out }
+    let .Some(place) = make_text(folder) else { return out }
+    let order = Files.array_of(Files.array_class(), Files.string_from(Files.string_class(), c"kMDItemFSContentChangeDate"))
+    let .Some(q) = Files.query_new(.None, text, .None, .Some(order)) else { return out }
+    Files.query_within(q, Files.array_of(Files.array_class(), place), 0u32)
+    // 1 is kMDQuerySynchronous.
+    if Files.query_run(q, 1) != 0u8 {
+        let name = Files.string_from(Files.string_class(), c"kMDItemPath")
+        // They come oldest first.
+        let n = Files.query_count(q)
+        for i in 0..std.num.min(n, limit) {
+            let .Some(item) = Files.query_result(q, n - 1 - i) else { continue }
+            let .Some(path) = Files.item_value(item, name) else { continue }
+            out.push(read_text(.Some(path)))
+            Files.release(path)
+        }
+    }
+    Files.release(q)
+    out
+}
+
+/// The two glass shapes behind the window's content. Never freed: they live as long as the app.
+@derive(Copy)
+pub struct Glass { priv window: Obj, priv holder: Obj, priv bar: Obj, priv button: Obj }
+
+priv fn rect(r: blink.Rect, height: f32) -> Frame {
+    // AppKit measures from the bottom.
+    Frame.new(r.x.to_f64(), (height - r.y - r.h).to_f64(), r.w.to_f64(), r.h.to_f64())
+}
+
+/// Puts the glass under the content of the app's window, which must be open.
+pub fn Glass.attach() -> Option<blink.Glass> needs { Cocoa } {
+    let .Some(window) = Cocoa.first_object(Cocoa.windows(Cocoa.shared_application(Cocoa.application_class()))) else { return .None }
+    let .Some(content) = Cocoa.content_view(window) else { return .None }
+    let all = Frame.new(0.0, 0.0, WIN_W.to_f64(), WIN_H.to_f64())
+    let container = Cocoa.init_with_frame(Cocoa.alloc(Cocoa.container_class()), all)
+    let holder = Cocoa.init_with_frame(Cocoa.alloc(Cocoa.view_class()), all)
+    let bar = Cocoa.init_with_frame(Cocoa.alloc(Cocoa.glass_class()), all)
+    let button = Cocoa.init_with_frame(Cocoa.alloc(Cocoa.glass_class()), all)
+    Cocoa.add_subview(holder, bar)
+    Cocoa.add_subview(holder, button)
+    Cocoa.set_content_view(container, holder)
+    // Closer than this, the two shapes flow into one.
+    Cocoa.set_spacing(container, (BUTTON_GAP - 2.0).to_f64())
+    Cocoa.insert_subview(content, container, -1, .None)
+    // The glass draws its own edge; a window shadow would lag behind the moving shape.
+    Cocoa.set_has_shadow(window, false)
+    .Some(blink.Glass { window, holder, bar, button })
+}
+
+/// Matches the glass to this moment of the animation.
+pub fn Glass.follow(g: blink.Glass, a: blink.App) needs { Cocoa } {
+    let bar = a.bar_rect()
+    let button = a.button_rect()
+    Cocoa.set_frame(g.bar, rect(bar, WIN_H))
+    Cocoa.set_corner_radius(g.bar, (BAR_H / 2.0).to_f64())
+    Cocoa.set_frame(g.button, rect(button, WIN_H))
+    Cocoa.set_corner_radius(g.button, (button.h / 2.0).to_f64())
+    Cocoa.set_hidden(g.button, a.side.x < 0.02)
+    Cocoa.set_alpha(g.holder, a.alpha().to_f64())
+}
+
+/// A little tint keeps small text readable over busy wallpapers.
+pub fn Glass.paint(g: blink.Glass, dark: bool) needs { Cocoa } {
+    let c: f64 = if dark { 0.08 } else { 1.0 }
+    let tint = Cocoa.srgb(Cocoa.color_class(), c, c, c, 0.3)
+    Cocoa.set_tint(g.bar, tint)
+    Cocoa.set_tint(g.button, tint)
+}
+
+/// Whether macOS lets Blink read what other apps copy.
+@derive(Copy, Eq, Show)
+pub enum Access { Unasked, Allowed, Refused }
+
+pub fn clipboard_access() -> blink.Access needs { Cocoa } {
+    match Cocoa.access_behavior(Cocoa.general_pasteboard(Cocoa.pasteboard_class())) {
+        0 => .Unasked
+        2 => .Allowed
+        _ => .Refused
+    }
+}
+
+/// Goes up every time anything is copied.
+pub fn clipboard_count() -> i64 needs { Cocoa } {
+    Cocoa.change_count(Cocoa.general_pasteboard(Cocoa.pasteboard_class()))
+}
+
+/// Password managers mark what they copy so that clipboard histories leave it alone.
+pub fn clipboard_is_secret() -> bool needs { Cocoa } {
+    let .Some(kinds) = Cocoa.types(Cocoa.general_pasteboard(Cocoa.pasteboard_class())) else { return false }
+    let s = Cocoa.string_class()
+    Cocoa.contains(kinds, Cocoa.string_from(s, c"org.nspasteboard.ConcealedType"))
+        || Cocoa.contains(kinds, Cocoa.string_from(s, c"org.nspasteboard.TransientType"))
+        || Cocoa.contains(kinds, Cocoa.string_from(s, c"org.nspasteboard.AutoGeneratedType"))
+}
+
+/// Puts the picture at `path` on the clipboard, as macOS itself does with a copied screenshot.
+pub fn copy_picture(path: str) -> bool needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        let kind = if path.ends_with(".png") { c"public.png" } else if path.ends_with(".heic") { c"public.heic" }
+            else if path.ends_with(".tiff") { c"public.tiff" } else { c"public.jpeg" }
+        let s = Cocoa.string_class()
+        let .Some(data) = Cocoa.data_from_file(Cocoa.data_class(), Cocoa.string_from(s, file)) else { return false }
+        let board = Cocoa.general_pasteboard(Cocoa.pasteboard_class())
+        let _ = Cocoa.clear_contents(board)
+        Cocoa.set_data(board, data, Cocoa.string_from(s, kind))
+    }
+}
+
+/// Writes the copied picture to `path`: a screenshot taken straight to the clipboard, say.
+/// Returns false when no picture is copied.
+pub fn write_copied_picture(path: str) -> bool needs { Cocoa } {
+    let pool = Cocoa.pool_push()
+    defer Cocoa.pool_pop(pool)
+    provide { std.mem.Arena } {
+        let file = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        let s = Cocoa.string_class()
+        let .Some(data) = Cocoa.data_for_type(Cocoa.general_pasteboard(Cocoa.pasteboard_class()), Cocoa.string_from(s, c"public.png")) else { return false }
+        Cocoa.write_to_file(data, Cocoa.string_from(s, file), true)
+    }
+}

@@ -1,0 +1,55 @@
+/// Packs the running program into `Blink.app`: `blink --bundle FOLDER`.
+namespace blink
+
+priv const INFO: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>CFBundleName</key><string>Blink</string>
+<key>CFBundleDisplayName</key><string>Blink</string>
+<key>CFBundleIdentifier</key><string>local.blink.finder</string>
+<key>CFBundleExecutable</key><string>blink</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.5.0</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+"
+
+/// Writes the app into `folder` and signs it for this Mac only. Returns whether signing worked.
+pub fn bundle(folder: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let app = "$folder/Blink.app"
+    std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+    std.sys.Fs.write_atomic("$app/Contents/Info.plist", INFO)?
+    let _ = std.sys.Fs.copy_file(std.sys.Process.self_path()?, "$app/Contents/MacOS/blink")?
+    let sign = std.sys.command("/usr/bin/codesign")
+    for a in ["--force", "--sign", "-", app] { sign.args.push(a.clone()) }
+    std.sys.Process.run_status(sign)?.status == .Code(0)
+}
+
+/// Adds or removes the login item: a small file macOS reads each time you log in.
+pub fn set_login(on: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let folder = "${std.sys.Env.var("HOME") ?? "/"}/Library/LaunchAgents"
+    let file = "$folder/local.blink.finder.plist"
+    if !on {
+        if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+        return
+    }
+    let me = std.sys.Process.self_path()?
+    let inside = "/Contents/MacOS/blink"
+    if !me.ends_with(".app$inside") { fail std.sys.IoError { path: "$me: run this from inside Blink.app", kind: .Invalid } }
+    let whole: str = me[0..me.len - inside.len].clone()
+    let app = whole.replace("&", "&amp;").replace("<", "&lt;")
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic(file, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict>
+<key>Label</key><string>local.blink.finder</string>
+<key>ProgramArguments</key><array>
+<string>/usr/bin/open</string><string>-g</string><string>$app</string><string>--args</string><string>--background</string>
+</array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+")?
+}

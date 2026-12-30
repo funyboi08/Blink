@@ -1,0 +1,203 @@
+/// Searching the whole index: split the words, score every row on all cores, keep the best.
+namespace blink
+
+priv const CHUNK: u64 = 8192
+priv const FOLDER_HIT: i32 = 420
+
+@derive(Copy)
+pub struct Hit {
+    pub row: u32
+    pub score: i32
+    /// What its typos cost, `SLIP` for each plainly wrong letter.
+    pub typos: u64
+    pub fit: blink.Fit
+}
+
+/// How sure a match is, from least to most.
+@derive(Copy, Eq, Ord, Show)
+pub enum Fit {
+    /// With typos, or by letters picked from several words.
+    Guess
+    /// An app by its short name, or a file with the typed letters inside a word.
+    Short
+    /// The start of the name or of its words, as typed.
+    Sure
+}
+
+/// Apps by short name or with typos that may go above the files. More would bury them.
+priv const GUESSED_APPS: u64 = 3
+
+pub fn parse_query(text: str) -> Vec<blink.Term> {
+    let out: Vec<blink.Term> = []
+    let bytes: [u8] = text
+    let from: u64 = 0
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == ' ' || bytes[i] == '/' {
+            if i > from && out.len() < 8 {
+                let t = blink.Term.new(bytes[from..i])
+                if t.key.len() > 0 { out.push(move t) }
+            }
+            from = i + 1
+        }
+    }
+    out
+}
+
+@inline
+priv fn key_view(ix: blink.Index, r: blink.Row) -> [u8] from { ix } {
+    ix.keys.view_of()[r.key_off.to_u64()..(r.key_off + r.key_len).to_u64()]
+}
+@inline
+priv fn starts_view(ix: blink.Index, r: blink.Row) -> [u8] from { ix } {
+    ix.starts.view_of()[r.key_off.to_u64()..(r.key_off + r.key_len).to_u64()]
+}
+
+priv fn has_ending(name: [u8], ending: [u8]) -> bool {
+    if name.len() <= ending.len() || name[name.len() - ending.len() - 1] != '.' { return false }
+    let from = name.len() - ending.len()
+    for i in 0..ending.len() {
+        let c = name[from + i]
+        let low = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if low != ending[i] { return false }
+    }
+    true
+}
+
+/// For each folder, which words its path already contains, so "taxes invoice" finds
+/// `Taxes/invoice.pdf`. Parents come first, so one pass is enough.
+priv fn folder_words(ix: blink.Index, terms: [blink.Term]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(ix.rows.len(), 0u8)
+    for i in 0..ix.rows.len() {
+        let r = ix.rows[i]
+        if r.kind is .File || r.parent == NO_PARENT { continue }
+        let bits = out[r.parent.to_u64()]
+        for t in 0..terms.len() {
+            if !terms[t].ending && terms[t].mask & (r.mask ^ std.u64.MAX) == 0
+                && term_score(terms[t], key_view(ix, r), starts_view(ix, r), r.mask).0 >= 800 {
+                bits |= 1u8 << t.to_u8()
+            }
+        }
+        out[i] = bits
+    }
+    out
+}
+
+priv fn row_score(ix: blink.Index, i: u64, terms: [blink.Term], folders: [u8], now: u32) -> Option<blink.Hit> {
+    let r = ix.rows[i]
+    if r.parent == NO_PARENT { return .None }
+    let fit: blink.Fit = .Sure
+    let typos: u64 = 0
+    let sum: i32 = 0
+    let typed: i32 = 0
+    let named = false
+    for t in 0..terms.len() {
+        let term = terms[t]
+        let (s, wrong): (i32, u64) = if term.ending {
+            (if has_ending(ix.name(i.to_u32()), term.key.view_of()) { 850 } else { 0 }, 0)
+        } else { term_score(term, key_view(ix, r), starts_view(ix, r), r.mask) }
+        if s > 0 { named = true }
+        if s < FOLDER_HIT && !term.ending && folders.len() > 0 && (folders[r.parent.to_u64()] >> t.to_u8()) & 1u8 == 1u8 {
+            s = FOLDER_HIT
+            wrong = 0
+        } else if s < WORD && !(r.kind is .App && wrong == 0 && s != MIDDLE && s > 0) {
+            // Apps also go by initials ("vsc"), which in a file's name are often chance.
+            let how: blink.Fit = if s == MIDDLE && !(r.kind is .App) { .Short } else { .Guess }
+            if r.kind is .App && term.mask & (r.mask ^ std.u64.MAX) == 0 {
+                if short_name(term.key.view_of(), key_view(ix, r), starts_view(ix, r)) is .Some((cost, clean)) {
+                    how = .Short
+                    s = std.num.max(s, 580 - 8 * cost.to_i32() + (if clean { 40 } else { 0 }))
+                    wrong = std.num.min(wrong, SLIP / 2)
+                    named = true
+                }
+            }
+            fit = std.num.min(fit, how)
+        }
+        if s == 0 { return .None }
+        sum += s
+        typos += wrong
+        typed += term.key.len().to_i32()
+    }
+    if !named { return .None }
+    let score = sum / terms.len().to_i32()
+    score += match r.kind { .App => 150, .Folder => 25, .File => 0 }
+    score -= std.num.min(r.depth.to_i32() * 5, 50)
+    score -= std.num.clamp((r.key_len.to_i32() - typed) * 2, 0, 60)
+    // An app's date is only when it was last updated.
+    if r.kind != .App && r.mtime > 0u32 && now >= r.mtime {
+        let days = (now - r.mtime) / 86_400u32
+        score += if days < 1u32 { 40 } else if days < 7u32 { 25 } else if days < 30u32 { 12 } else { 0 }
+    }
+    .Some(blink.Hit { row: i.to_u32(), score: std.num.max(score, 1), typos, fit })
+}
+
+/// Best first: score, then the shorter name, then the newer file.
+priv fn is_better(ix: blink.Index, a: blink.Hit, b: blink.Hit) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    let ra = ix.rows[a.row.to_u64()]
+    let rb = ix.rows[b.row.to_u64()]
+    if ra.key_len != rb.key_len { return ra.key_len < rb.key_len }
+    if ra.mtime != rb.mtime { return ra.mtime > rb.mtime }
+    a.row < b.row
+}
+
+priv fn keep(ix: blink.Index, mut best: Vec<blink.Hit>, h: blink.Hit, limit: u64) {
+    if best.len() == limit {
+        if !is_better(ix, h, best[limit - 1]) { return }
+        best.truncate(limit - 1)
+    }
+    best.push(h)
+    let i = best.len() - 1
+    while i > 0 && is_better(ix, best[i], best[i - 1]) {
+        best.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv struct Found { apps: Vec<blink.Hit>, files: Vec<blink.Hit> }
+
+/// The best `limit` rows for `text`: apps first, then files and folders. `now` is the current time
+/// in Unix seconds.
+pub fn search(ix: blink.Index, text: str, limit: u64, now: u32) -> Vec<blink.Hit> needs { std.tasks.Tasks } {
+    let terms = parse_query(text)
+    if terms.len() == 0 || limit == 0 { return [] }
+    let folders: Vec<u8> = if terms.len() > 1 { folder_words(ix, terms) } else { [] }
+    let chunks: Vec<u64> = []
+    for c in 0..(ix.rows.len() + CHUNK - 1) / CHUNK { chunks.push(c) }
+    let parts = std.tasks.par_map(chunks) { c =>
+        let best = Found { apps: [], files: Vec.with_capacity(limit) }
+        for i in c * CHUNK..std.num.min((c + 1) * CHUNK, ix.rows.len()) {
+            let .Some(h) = row_score(ix, i, terms, folders, now) else { continue }
+            if ix.rows[i].kind is .App { best.apps.push(h) } else { keep(ix, mut best.files, h, limit) }
+        }
+        best
+    }
+    let apps: Vec<blink.Hit> = []
+    let files: Vec<blink.Hit> = Vec.with_capacity(limit)
+    for part in parts {
+        for h in part.apps { apps.push(h) }
+        for h in part.files { keep(ix, mut files, h, limit) }
+    }
+    apps.sort_by { a, b => if a.fit != b.fit { b.fit.cmp(a.fit) } else if is_better(ix, a, b) { .Less } else { .Greater } }
+    // Once something fits well, wilder guesses are only noise.
+    let fewest: u64 = 9999
+    let named = false
+    for h in apps { fewest = std.num.min(fewest, h.typos) }
+    for h in files { fewest = std.num.min(fewest, h.typos); if h.fit != .Guess { named = true } }
+    let allowed = std.num.max(fewest, SLIP)
+    let out: Vec<blink.Hit> = Vec.with_capacity(limit)
+    let rest: Vec<blink.Hit> = Vec.with_capacity(limit)
+    let guessed: u64 = 0
+    let short = true
+    for t in terms { if !is_shortened(t.key) { short = false } }
+    for h in apps {
+        if h.typos > allowed { continue }
+        // "nts" means Notes whatever the files are called. But "plan" may be just that, so when a
+        // file has the word, an app that only resembles it has to win on its score.
+        let first = h.fit is .Sure || (guessed < GUESSED_APPS && (!named || (short && h.fit is .Short)))
+        if h.fit != .Sure && first { guessed += 1 }
+        if !first { keep(ix, mut rest, h, limit) } else if out.len() < limit { out.push(h) }
+    }
+    for h in files { if h.typos <= allowed { keep(ix, mut rest, h, limit) } }
+    for h in rest { if out.len() < limit { out.push(h) } }
+    out
+}

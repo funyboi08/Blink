@@ -1,0 +1,372 @@
+/// `blink`: a fast, typo-tolerant file finder for macOS.
+/// With no arguments it runs the app; `blink --find WORDS` searches once in the
+/// terminal, `blink --bundle FOLDER` makes `Blink.app` there, `blink --login on|off` sets whether
+/// macOS starts it at login, `blink --screenshots on|off` sets whether screenshots go to Blink or to
+/// Downloads, and `--background` starts it without showing the window.
+namespace blink
+
+/// The folders worth searching: apps, the home folder and iCloud Drive.
+pub fn find_roots(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications", home.clone(), "$home/Library/Mobile Documents/com~apple~CloudDocs"] {
+        if std.sys.Fs.exists(r) ?? false { out.push(r.clone()) }
+    }
+    out
+}
+
+pub fn wall_seconds() -> u32 needs { std.sys.Clock } {
+    let s = std.sys.Clock.wall().ns / 1_000_000_000
+    if s > 0 { s.to_u32() } else { 0u32 }
+}
+
+/// Prints the list the window would show, and how long that takes.
+priv fn find_once(words: [str]) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Host, Files } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let a = blink.App { home: home.clone(), now: wall_seconds() }
+    a.take_panes(read_panes(), counts_in_lakhs())
+    let t0 = std.perf.now_ns()
+    a.take_index(scan(find_roots(home), home), t0)
+    let t1 = std.perf.now_ns()
+    a.field.set(std.text.join(words.to_vec(), " "))
+    // Repeat to time it steadily.
+    let best_ns: u64 = std.u64.MAX
+    let worst_ns: u64 = 0
+    for _i in 0..50u64 {
+        let from = std.perf.now_ns()
+        a.refresh(false)
+        let took = std.perf.now_ns() - from
+        best_ns = std.num.min(best_ns, took)
+        worst_ns = std.num.max(worst_ns, took)
+    }
+    for i in 0..std.num.min(a.items.len(), 10) { std.sys.Stdio.write_out("${a.items[i].name}\t${a.items[i].place}\t${a.items[i].path}\n")? }
+    std.sys.Stdio.eprintln("${a.index.len()} items scanned in ${(t1 - t0) / 1_000_000} ms; search ${best_ns / 1000} to ${worst_ns / 1000} us")
+}
+
+/// How many files are listed for what's inside them.
+priv const INSIDE: u64 = 8
+
+/// What the background task sends back: the files, and whether macOS is in dark mode.
+priv struct Scan { index: blink.Index, dark: bool }
+
+/// The setting is missing altogether in light mode.
+priv fn is_dark_mode() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    for a in ["read", "-g", "AppleInterfaceStyle"] { c.args.push(a.clone()) }
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return true }
+    out.stdout.trim() == "Dark"
+}
+
+/// Whether numbers are written 12,34,567 where the Mac is set to: India and its neighbours.
+priv fn counts_in_lakhs() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    for a in ["read", "-g", "AppleLocale"] { c.args.push(a.clone()) }
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return false }
+    for place in ["_IN", "_PK", "_BD", "_NP", "_LK"] { if out.stdout.trim().contains(place) { return true } }
+    false
+}
+
+/// Documents, and not the source code of programs.
+priv const DOCUMENTS: str = "(kMDItemContentTypeTree == \"public.composite-content\" || kMDItemContentTypeTree == \"public.spreadsheet\" || kMDItemContentTypeTree == \"public.presentation\" || kMDItemContentType == \"public.plain-text\" || kMDItemContentType == \"net.daringfireball.markdown\")"
+
+/// Documents in the home folder with every word of `text` inside them, from the index macOS keeps
+/// for this. Blink never opens the documents itself.
+pub fn look_inside(text: str, home: str) -> Vec<str> needs { Files } {
+    let query: str = ""
+    for w in text.split(" ") {
+        let word = w.trim()
+        if word.is_empty() { continue }
+        // These mean something in the query language.
+        for c in std.bytes.of_str(word) { if c == '"' || c == '\\' || c == '*' { return [] } }
+        query = std.text.concat(query, " && kMDItemTextContent == \"$word*\"cdw")
+    }
+    if query.is_empty() { return [] }
+    let out: Vec<str> = []
+    for p in ask_index(std.text.concat(DOCUMENTS, query), home, 600) {
+        if out.len() == INSIDE { break }
+        // Libraries, build folders and the insides of packages aren't documents.
+        let own = true
+        for part in ["/Library/", "/node_modules/", "/.", ".app/", ".xcodeproj/", "/venv/", "/site-packages/", "/build/"] { if p.contains(part) { own = false } }
+        if own { out.push(p.clone()) }
+    }
+    out
+}
+
+/// What the background tasks send back.
+priv enum News { Panes { panes: blink.Panes, lakhs: bool }, Found { text: str, files: Vec<str>, meaning: str }, Thumb { path: str, picture: blink.Picture, wide: u32, high: u32 }, Saved { path: str, ok: bool } }
+
+priv fn boot_seconds() -> u32 needs { std.sys.Process } {
+    let c = std.sys.command("/usr/sbin/sysctl")
+    for a in ["-n", "kern.boottime"] { c.args.push(a.clone()) }
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return 0u32 }
+    boot_time(out.stdout)
+}
+
+/// Carries out opening, revealing and copying, away from the window's thread.
+priv fn carry_out(ask: blink.Ask) needs { std.sys.Process } {
+    let cmd = match ask {
+        .Open(p) => { let c = std.sys.command("/usr/bin/open"); c.args.push(p.clone()); c }
+        .ClipboardSettings => {
+            let c = std.sys.command("/usr/bin/open")
+            c.args.push("x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard")
+            c
+        }
+        .Reveal(p) => { let c = std.sys.command("/usr/bin/open"); c.args.push("-R"); c.args.push(p.clone()); c }
+        _ => return
+    }
+    let _ = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn run_app(hidden: bool) -> u8 needs { Cocoa, Files, ui.WindowHost, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Host } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let roots = find_roots(home)
+    let jobs: std.sync.Channel<blink.Ask> = std.sync.Channel.unbounded()
+    let scans: std.sync.Channel<Scan> = std.sync.Channel.unbounded()
+    let rounds: std.sync.Channel<()> = std.sync.Channel.unbounded()
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    let looks: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    clear_old_shots(shots_folder(home), boot_seconds())
+    let code: u8 = 0
+    scope {
+        // Scanning has its own task: it stands still while macOS asks whether Blink may read a
+        // folder, and nothing else should wait for that.
+        let scanner: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while try { let _ = rounds.recv()?; true } catch { std.sync.ChannelClosed { .. } => false } {
+                let _ = scans.try_send(Scan { index: scan(roots, home), dark: is_dark_mode() })
+            }
+        }
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+            // Ends when the window loop closes `jobs`.
+            while true {
+                let next: Option<blink.Ask> = try { .Some(jobs.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+                let .Some(ask) = move next else { break }
+                match ask {
+                    .Thumb(p) => if make_thumb(p, cache_folder(home)) is .Some((picture, wide, high)) {
+                        let _ = news.try_send(.Thumb { path: p.clone(), picture: move picture, wide, high })
+                    }
+                    .SaveShot(p) => { let _ = news.try_send(.Saved { path: p.clone(), ok: save_shot(p, "$home/Downloads") }) }
+                    _ => carry_out(ask)
+                }
+            }
+        }
+        // Reads System Settings once, then looks inside files. Its own task too, so that opening
+        // something never waits for a search.
+        let reader: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let _ = news.try_send(.Panes { panes: read_panes(), lakhs: counts_in_lakhs() })
+            while true {
+                let next: Option<str> = try { .Some(looks.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+                let .Some(text) = move next else { break }
+                // Only the latest matters.
+                while looks.try_recv() is .Ok(later) { text = move later }
+                let word = asked_word(text)
+                let _ = news.try_send(if word.is_empty() { .Found { text: text.clone(), files: look_inside(text, home), meaning: "" } }
+                    else { .Found { text: text.clone(), files: [], meaning: look_up(word) } })
+            }
+        }
+        code = window_loop(home, jobs, rounds, scans, news, looks, hidden)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(rounds)
+        std.sync.Channel.close(looks)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move scanner)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move reader)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move scans)
+    std.sync.Channel.release(move rounds)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move looks)
+    code
+}
+
+/// Declares the one window, which hides once the closing animation is over.
+pub fn shell(a: blink.App, mut sh: ui.app.Shell<ui.app.Main, blink.Msg>) {
+    sh.window_with(ui.app.MAIN, "Blink", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.Size { w: WIN_W, h: WIN_H }, origin: a.origin, visible: a.on_screen() }
+    })
+    sh.on_change { w => .Focus(w.focused) }
+    sh.on_quit(.Quit)
+    if a.scanning { sh.every("scan", std.time.millis(if a.shown { 15 } else { 250 }), .Tick) }
+    if a.shown && a.look_ns != 0 { sh.every("look", std.time.millis(60), .Tick) }
+    // Wakes the loop to see whether something new was copied.
+    sh.every("clipboard", std.time.millis(500), .Tick)
+}
+
+pub fn focus_field(mut cmds: ui.Cmds<blink.Msg>) {
+    cmds.focus(ui.key("root").child("panel").child("bar").child("line").child("query"))
+}
+
+pub fn on_msg(mut a: blink.App, move msg: blink.Msg, mut cmds: ui.Cmds<blink.Msg>) needs { std.tasks.Tasks, ui.WindowHost } {
+    let was = (a.shown, a.mode)
+    let pressed = msg is .Press { .. }
+    a.update(move msg, std.perf.now_ns())
+    if a.shown && (pressed || was != (a.shown, a.mode)) { focus_field(mut cmds) }
+    measure(mut a)
+}
+
+/// Where each letter is, so the mouse finds the right one.
+pub fn measure(mut a: blink.App) needs { ui.WindowHost } {
+    a.field.layout(a.host, ui.FieldFont { size: TEXT_SIZE, face: ui.FACE_REGULAR }, TEXT_W)
+}
+
+/// Where the window goes on the screen the pointer is on: centered, a little above the middle.
+priv fn find_origin(mut sh: ui.Window) -> ui.app.Point needs { ui.WindowHost } {
+    let .Some(d) = sh.display_at_pointer() else { return ui.app.Point { x: 300.0, y: 300.0 } }
+    let s = std.simd.f32x4.to_array(d.frame)
+    // The bar is centered, with the button beside it, as in Spotlight. The origin is bottom left.
+    ui.app.Point {
+        x: std.f32.round(s[0] + (s[2] - WIDTH) / 2.0 - MARGIN)
+        y: std.f32.round(s[1] + s[3] * 0.76 + MARGIN - WIN_H)
+    }
+}
+
+/// How often to look for new screenshots.
+priv const LOOK_NS: u64 = 400_000_000
+
+priv fn window_loop(home: str, jobs: std.sync.Channel<blink.Ask>, rounds: std.sync.Channel<()>, scans: std.sync.Channel<Scan>, news: std.sync.Channel<News>, looks: std.sync.Channel<str>, hidden: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, Cocoa } {
+    let r = ui.app.Runner.open<ui.app.Main, blink.Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let app = blink.App { home: home.clone(), now: wall_seconds() }
+    app.show(std.perf.now_ns())
+    if hidden { app.hide() }
+    let glass: Option<blink.Glass> = .None
+    let copied: i64 = -1
+    let folder = shots_folder(home)
+    let looked_ns: u64 = 0
+    let last_ns: u64 = 0
+    while r.next(
+        mut app,
+        { a, mut sh => shell(a, mut sh) },
+        { _w, a, mut v => draw(a, mut v) },
+        { mut a, move msg, mut cmds => on_msg(mut a, move msg, mut cmds) },
+    ) {
+        if glass is .None {
+            if !r.is_open(ui.app.MAIN) { return 2u8 }
+            glass = blink.Glass.attach()
+            let ok = false
+            // Key code 49 is the space bar.
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                let _ = sh.set_glass(app.backing())
+                ok = sh.register_hotkey(HOTKEY, 49u32, ui.Mods { cmd: true })
+                let _ = sh.register_hotkey(HOTKEY_SPARE, 49u32, ui.Mods { opt: true })
+                app.calm = sh.has_cap(ui.CAP_REDUCE_MOTION)
+                app.host = sh.host_handle()
+            }
+            app.hotkey_ok = ok
+            measure(mut app)
+            if glass is .Some(g) { g.paint(app.dark); g.follow(app) } else { return 3u8 }
+            let _ = r.send(mut app, ui.app.MAIN, .Tick) { mut _a, move _m, mut cmds => focus_field(mut cmds) }
+            r.invalidate(ui.app.MAIN)
+        }
+        if app.shown && app.origin is .None {
+            let _ = r.with_window(ui.app.MAIN) { mut sh => app.origin = .Some(find_origin(mut sh)) }
+            r.wake_now()
+        }
+        if scans.try_recv() is .Ok(got) {
+            app.now = wall_seconds()
+            if got.dark != app.dark {
+                app.dark = got.dark
+                if glass is .Some(g) { g.paint(app.dark) }
+                let _ = r.with_window(ui.app.MAIN) { mut sh => { let _ = sh.set_glass(app.backing()) } }
+            }
+            app.take_index(move got.index, std.perf.now_ns())
+            r.invalidate(ui.app.MAIN)
+        }
+        while news.try_recv() is .Ok(got) {
+            match move got {
+                .Thumb { path, picture, wide, high } => {
+                    let id = ui.ImageId.none()
+                    let _ = r.with_window(ui.app.MAIN) { mut sh => id = sh.upload_image(picture.rgba.view_of(), picture.w, picture.h) }
+                    if !app.take_thumb(path, id, picture.w.to_f32(), picture.h.to_f32(), wide, high) { app.asks.push(.DropThumb(id)) }
+                }
+                .Saved { path, ok } => app.note_saved(path, ok)
+                .Panes { panes, lakhs } => app.take_panes(move panes, lakhs)
+                .Found { text, files, meaning } => app.take_found(text, move files, move meaning)
+            }
+            r.invalidate(ui.app.MAIN)
+        }
+        let look_ns = std.perf.now_ns()
+        if looked_ns == 0 || look_ns > looked_ns + LOOK_NS {
+            app.now = wall_seconds()
+            app.take_shots(list_shots(folder), looked_ns != 0)
+            looked_ns = look_ns
+        }
+        // Reading without permission would make macOS ask after every copy, so this only looks.
+        let count = clipboard_count()
+        app.access = clipboard_access()
+        if count != copied && app.access is .Allowed {
+            take_clipboard(mut r, mut app, if copied == -1 { "" } else { folder })
+            copied = count
+        }
+        let asks = move app.asks
+        app.asks = []
+        for ask in move asks {
+            match move ask {
+                .Quit => r.request_quit()
+                .Scan => { let _ = rounds.try_send(()) }
+                .Look(text) => { let _ = looks.try_send(move text) }
+                .Copy(p) => { let _ = r.with_window(ui.app.MAIN) { mut sh => { let _ = sh.clipboard_write(p) } } }
+                .CopyPicture(p) => { if copy_picture(p) { copied = clipboard_count() } }
+                .DropThumb(id) => { let _ = r.with_window(ui.app.MAIN) { mut sh => sh.release_image(id) } }
+                .ReadClipboard => { copied = count; take_clipboard(mut r, mut app, ""); app.access = clipboard_access() }
+                other => { let _ = jobs.try_send(move other) }
+            }
+        }
+        // One step of the animation per frame, with the glass and its content moving together.
+        let now_ns = std.perf.now_ns()
+        let seconds = if last_ns == 0 { 0.008 } else { (now_ns - last_ns).to_f32() / 1.0e9 }
+        let moving = (app.origin is .Some(_) || !app.shown) && app.step(seconds)
+        if moving || last_ns != 0 {
+            if glass is .Some(g) { g.follow(app) }
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+        last_ns = if moving { now_ns } else { 0 }
+    }
+    0u8
+}
+
+/// Records what was copied. A picture goes into `folder`, unless that's empty: what was copied
+/// before Blink started may already be there.
+priv fn take_clipboard(mut r: ui.app.Runner<ui.app.Main, blink.Msg>, mut app: blink.App, folder: str) needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, Cocoa } {
+    if clipboard_is_secret() { return }
+    let text: str = ""
+    let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
+    app.now = wall_seconds()
+    app.add_clip(text)
+    if text.is_empty() && !folder.is_empty() && write_copied_picture("$folder/Copied picture ${app.now}.png") {
+        app.take_shots(list_shots(folder), false)
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+pub fn main() -> u8 {
+    provide { Cocoa, Files, ui.WindowHost, std.tasks.PoolTasks, std.sys.Host, std.os.Libc, walk.DarwinBulkSys } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "--find" {
+            find_once(args.view_of()[1..]) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if args.len() == 2 && args[0] == "--bundle" {
+            let signed = bundle(args[1]) catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not write $path"); return 1u8 }
+            }
+            return if signed { 0u8 } else { 1u8 }
+        }
+        if args.len() == 2 && args[0] == "--login" && (args[1] == "on" || args[1] == "off") {
+            set_login(args[1] == "on") catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not change $path"); return 1u8 }
+            }
+            return 0u8
+        }
+        if args.len() == 2 && args[0] == "--screenshots" && (args[1] == "on" || args[1] == "off") {
+            let ok = set_screenshots(args[1] == "on", std.sys.Env.var("HOME") ?? "/") catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("could not change $path"); return 1u8 }
+            }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        run_app(args.len() == 1 && args[0] == "--background")
+    }
+}

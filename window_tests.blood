@@ -1,0 +1,233 @@
+/// Drives the real window code with real key events, in a window that is never put on screen.
+namespace blink
+
+priv const DOWN_KEY: i32 = 63233
+priv const ENTER_KEY: i32 = 13
+priv const ESCAPE_KEY: i32 = 27
+priv const BACKSPACE_KEY: i32 = 127
+
+priv struct Rig { r: ui.app.Runner<ui.app.Main, blink.Msg>, app: blink.App }
+
+priv fn Rig.turns(mut g: Rig, n: u64) needs { ui.WindowHost, std.tasks.Tasks } {
+    for _i in 0..n {
+        g.r.wake_now()
+        let _ = g.r.next(
+            mut g.app
+            { a, mut sh => shell(a, mut sh) }
+            { _w, a, mut v => draw(a, mut v) }
+            { mut a, move m, mut cmds => on_msg(mut a, move m, mut cmds) }
+        )
+    }
+}
+
+priv fn Rig.post(mut g: Rig, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost, std.tasks.Tasks } {
+    settle(mut g.app)
+    // The main loop draws every step of the animation.
+    g.r.invalidate(ui.app.MAIN)
+    g.turns(1)
+    let _ = g.r.with_window(ui.app.MAIN) { mut sh => assert sh.post_event(kind, mods, a, b) }
+    g.turns(2)
+}
+
+/// Positions travel in sixteenths of a point.
+priv fn Rig.click(mut g: Rig, x: f32, y: f32) needs { ui.WindowHost, std.tasks.Tasks } {
+    let px = std.f32.round(x * 16.0).to_i32()
+    let py = std.f32.round(y * 16.0).to_i32()
+    g.post(ui.engine.EV_MOVE, 0u32, px, py)
+    g.post(ui.engine.EV_DOWN, 0u32, px, py)
+    g.post(ui.engine.EV_UP, 0u32, px, py)
+}
+
+priv fn Rig.write(mut g: Rig, text: str) needs { ui.WindowHost, std.tasks.Tasks } {
+    for c in std.bytes.of_str(text) { g.post(ui.engine.EV_TEXT, 0u32, 0, c.to_i32()) }
+}
+
+priv fn Rig.open() -> Rig needs { ui.WindowHost, std.tasks.Tasks } {
+    let g = Rig { r: ui.app.Runner.open_headless<ui.app.Main, blink.Msg>(), app: sample_app() }
+    g.r.set_quit_policy(.Explicit)
+    g.r.set_idle_wait_ms(0)
+    g.app.origin = .Some(ui.app.Point { x: 100.0, y: 100.0 })
+    g.app.show(0)
+    g.app.origin = .Some(ui.app.Point { x: 100.0, y: 100.0 })
+    settle(mut g.app)
+    g.turns(2)
+    let _ = g.r.send(mut g.app, ui.app.MAIN, .Tick) { mut _a, move _m, mut cmds => focus_field(mut cmds) }
+    g.turns(2)
+    g
+}
+
+test "typing a misspelling, then Down and Enter, opens the second result" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        assert g.r.is_open(ui.app.MAIN)
+        g.write("reprot")
+        assert g.app.field.value == "reprot"
+        assert g.app.items.len() == 21
+        g.post(ui.engine.EV_KEY, 0u32, DOWN_KEY, 0)
+        assert g.app.selected == 1
+        let want = g.app.items[1].path.clone()
+        g.post(ui.engine.EV_KEY, 0u32, ENTER_KEY, 0)
+        assert !g.app.shown
+        assert g.app.asks[0] is .Open(p) && p == want
+        g.r.close()
+    }
+}
+
+test "the hotkey brings a hidden window back, ready to type" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        g.write("saf")
+        g.post(ui.engine.EV_KEY, 0u32, ESCAPE_KEY, 0)
+        assert !g.app.shown
+        g.post(ui.engine.EV_HOTKEY, 0u32, HOTKEY.to_i32(), 0)
+        assert g.app.shown
+        // The main loop picks the place before the window shows.
+        assert !g.app.on_screen()
+        g.app.origin = .Some(ui.app.Point { x: 100.0, y: 100.0 })
+        g.turns(2)
+        // The old text is selected, so typing replaces it.
+        g.write("r")
+        assert g.app.field.value == "r"
+        g.r.close()
+    }
+}
+
+test "Cmd+4 opens the clipboard, and Enter copies the chosen text again" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        g.app.add_clip("first text")
+        g.app.add_clip("second text")
+        g.post(ui.engine.EV_KEY, 1u32, '4', 0)
+        assert g.app.mode is .Clips
+        assert g.app.items.len() == 2
+        g.write("frist")
+        assert g.app.items.len() == 1
+        g.post(ui.engine.EV_KEY, 0u32, ENTER_KEY, 0)
+        assert !g.app.shown
+        let last = g.app.asks.len() - 1
+        assert g.app.asks[last] is .Copy(t) && t == "first text"
+        g.r.close()
+    }
+}
+
+test "clicking the round button opens the clipboard, and clicking beside the glass closes" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        let b = g.app.button_rect()
+        g.click(b.x + b.w / 2.0, b.y + b.h / 2.0)
+        assert g.app.mode is .Clips && g.app.shown
+        g.click(MARGIN + 30.0, MARGIN + BAR_H / 2.0)
+        assert g.app.shown
+        g.click(WIN_W - 5.0, WIN_H - 5.0)
+        assert !g.app.shown
+        g.r.close()
+    }
+}
+
+test "clicking Save on a screenshot saves it and leaves the window open" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        g.app.access = .Allowed
+        g.app.take_shots([blink.Shot { path: "/s/B.png", at: 2u32 }, blink.Shot { path: "/s/A.png", at: 1u32 }], false)
+        g.post(ui.engine.EV_KEY, 1u32, '4', 0)
+        assert g.app.items.len() == 2
+        let bar = g.app.bar_rect()
+        // The second row isn't selected, so its button is at the very end.
+        g.click(bar.x + bar.w - PAD - 12.0 - 37.0, MARGIN + BAR_H + ROW_H * 1.5)
+        assert g.app.shown && g.app.selected == 1
+        let last = g.app.asks.len() - 1
+        assert g.app.asks[last] is .SaveShot(p) && p == "/s/A.png"
+        // Cmd+S does the same for the selected one.
+        g.post(ui.engine.EV_KEY, 1u32, 's', 0)
+        assert g.app.asks.len() == last + 2 && g.app.asks[last + 1] is .SaveShot(_)
+        g.r.close()
+    }
+}
+
+priv fn px(x: f32) -> i32 { std.f32.round(x * 16.0).to_i32() }
+
+/// Presses at `from`, moves to `to` in a few steps and lets go, both from where the text starts.
+priv fn Rig.drag(mut g: Rig, from: f32, to: f32, mods: u32) needs { ui.WindowHost, std.tasks.Tasks } {
+    let left = g.app.bar_rect().x + TEXT_X
+    let y = px(MARGIN + BAR_H / 2.0)
+    g.post(ui.engine.EV_MOVE, mods, px(left + from), y)
+    g.post(ui.engine.EV_DOWN, mods, px(left + from), y)
+    for i in 1..=4u64 { g.post(ui.engine.EV_MOVE, mods, px(left + from + (to - from) * i.to_f32() / 4.0), y) }
+    g.post(ui.engine.EV_UP, mods, px(left + to), y)
+}
+
+test "dragging over the text selects it, and Backspace deletes it" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        // From the empty end to the start, the other way, and starting on the magnifying glass.
+        for (from, to) in [(400.0f32, -2.0f32), (1.0, 400.0), (-40.0, 400.0)] {
+            g.write("report")
+            assert g.app.field.value == "report"
+            g.drag(from, to, 0u32)
+            assert g.app.field.selected() == "report"
+            assert g.app.shown && !g.app.pressing
+            g.post(ui.engine.EV_KEY, 0u32, BACKSPACE_KEY, 0)
+            assert g.app.field.value == ""
+        }
+        g.r.close()
+    }
+}
+
+test "part of the text can be selected, replaced by typing, and stretched with Shift" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        g.write("report")
+        let two = g.app.field.byte_x(2) ?? 0.0
+        let five = g.app.field.byte_x(5) ?? 0.0
+        let six = g.app.field.byte_x(6) ?? 0.0
+        assert two > 0.0 && five > two && six > five
+        g.drag(two, five, 0u32)
+        assert g.app.field.selected() == "por"
+        g.drag(six, six, 2u32)
+        assert g.app.field.selected() == "port"
+        g.write("x")
+        assert g.app.field.value == "rex"
+        // A plain click only moves the cursor, and letting go ends the selection.
+        g.drag(0.0, 0.0, 0u32)
+        assert g.app.field.selected() == "" && g.app.field.selection.caret == 0
+        let left = g.app.bar_rect().x + TEXT_X
+        g.post(ui.engine.EV_MOVE, 0u32, px(left + 200.0), px(MARGIN + BAR_H / 2.0))
+        assert g.app.field.selected() == ""
+        g.write("a")
+        assert g.app.field.value == "arex"
+        g.r.close()
+    }
+}
+
+test "two quick clicks take a word, three take everything" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.field.set("tax report")
+        measure(mut a)
+        let x = (a.field.byte_x(5) ?? 0.0) + 1.0
+        a.update(.Press { x, shift: false, ns: 1_000_000_000 }, 0)
+        a.update(.Lift, 0)
+        assert a.field.selected() == ""
+        a.update(.Press { x, shift: false, ns: 1_200_000_000 }, 0)
+        a.update(.Lift, 0)
+        assert a.field.selected() == "report"
+        a.update(.Press { x, shift: false, ns: 1_400_000_000 }, 0)
+        assert a.field.selected() == "tax report"
+    }
+}
+
+test "text longer than the bar is selected where the mouse is" {
+    provide { ui.WindowHost, std.tasks.PoolTasks } {
+        let g = Rig.open()
+        let long = "abcdefghij".repeat(12)
+        g.write(long)
+        assert (g.app.field.byte_x(long.len()) ?? 0.0) > 0.0
+        // The end is in view, so a drag from there takes the last letters, but not the first.
+        g.drag(TEXT_W - 1.0, TEXT_W - 100.0, 0u32)
+        let some = g.app.field.selected()
+        assert some.len() > 3 && some.len() < 40 && long.ends_with(some)
+        g.post(ui.engine.EV_KEY, 0u32, BACKSPACE_KEY, 0)
+        assert g.app.field.value.len() == long.len() - some.len()
+        g.r.close()
+    }
+}

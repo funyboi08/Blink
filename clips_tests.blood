@@ -1,0 +1,53 @@
+namespace blink
+
+test "the history keeps the newest first, once each, and forgets the oldest" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        for i in 0..150u64 { a.add_clip("text $i") }
+        assert a.clips.len() == CLIPS && a.clips[0].text == "text 149"
+        a.add_clip("text 100")
+        assert a.clips.len() == CLIPS && a.clips[0].text == "text 100"
+        a.add_clip("")
+        assert a.clips[0].text == "text 100"
+    }
+}
+
+test "long, odd and Hindi texts are shown on one line and copied back whole" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.update(.Clips, 0)
+        let long = "\n  \u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}\n\tdost ".repeat(60)
+        a.add_clip(long)
+        assert a.items.len() == 1
+        assert a.items[0].name.starts_with("\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947} dost")
+        assert a.items[0].name.len < 200
+        a.update(.Open, 0)
+        let last = a.asks.len() - 1
+        assert a.asks[last] is .Copy(t) && t == long
+    }
+}
+
+test "without permission, Enter opens the setting and nothing is read" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.show(0)
+        a.asks.clear()
+        a.access = .Refused
+        a.update(.Clips, 0)
+        assert a.asks.len() == 0
+        a.update(.Open, 0)
+        assert a.asks.len() == 1 && a.asks[0] is .ClipboardSettings
+    }
+}
+
+test "Escape leaves the clipboard first, then closes" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.show(0)
+        a.update(.Clips, 0)
+        a.update(.Escape, 0)
+        assert a.mode is .Files && a.shown
+        a.update(.Escape, 0)
+        assert !a.shown
+    }
+}

@@ -1,0 +1,196 @@
+/// What the window looks like.
+namespace blink
+
+pub const WIDTH: f32 = 680.0
+pub const BAR_H: f32 = 56.0
+pub const ROW_H: f32 = 48.0
+pub const PAD: f32 = 8.0
+/// The box a screenshot's small picture fits in.
+priv const THUMB_W: f32 = 58.0
+priv const THUMB_H: f32 = 38.0
+/// The search bar: its padding, the magnifying glass and the gap after it, then the text.
+priv const BAR_PAD: f32 = 18.0
+priv const GLASS_W: f32 = 26.0
+priv const BAR_GAP: f32 = 12.0
+priv const TEXT_PAD: f32 = 8.0
+pub const TEXT_X: f32 = 64.0
+pub const TEXT_W: f32 = 590.0
+pub const TEXT_H: f32 = 40.0
+pub const TEXT_SIZE: f32 = 23.0
+/// Clear space around everything, so bounces aren't cut off.
+pub const MARGIN: f32 = 24.0
+pub const BUTTON_GAP: f32 = 12.0
+/// The window itself never changes size; the glass moves inside it.
+pub const WIN_W: f32 = 796.0
+pub const WIN_H: f32 = 496.0
+
+/// Clears the window's own backing, which only happens while it has some glass or frost, so this
+/// asks for too little to see. `native.blood` draws the real glass.
+pub fn App.backing(a: blink.App) -> ui.GlassKnobs {
+    let g = ui.GlassKnobs.off()
+    g.frost_opacity = 0.003
+    g.appearance = if a.dark { .Dark } else { .Light }
+    g
+}
+
+/// Text and shading: white on dark glass, black on light.
+priv fn App.shade(a: blink.App, alpha: f32) -> ui.Color {
+    let c: u8 = if a.dark { 255u8 } else { 0u8 }
+    ui.Color.srgb(c, c, c, alpha)
+}
+
+priv fn sides(pt: f32) -> ui.Insets { ui.Insets { left: pt, right: pt, top: 0.0, bottom: 0.0, specified: true } }
+
+pub fn draw(a: blink.App, mut v: ui.View<blink.Msg>) {
+    v.key(.Hotkey(HOTKEY), ui.Mods {}, .Toggle)
+    v.key(.Hotkey(HOTKEY_SPARE), ui.Mods {}, .Toggle)
+    v.key(.Char('c'), ui.Mods { cmd: true }, .Copy)
+    v.key(.Char('4'), ui.Mods { cmd: true }, .Clips)
+    v.key(.Char('s'), ui.Mods { cmd: true }, .Save(a.selected))
+    v.key(.Char('b'), ui.Mods { cmd: true }, .Web)
+    v.key(.Char('q'), ui.Mods { cmd: true }, .Quit)
+    let bar = a.bar_rect()
+    let button = a.button_rect()
+    // Never fully clear: the text field can't take focus in something invisible, and the first
+    // letters typed after the shortcut would be lost.
+    let root = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), opacity: std.num.max(a.alpha(), 0.02)
+        pad: ui.Insets { left: bar.x, top: bar.y, right: 0.0, bottom: 0.0, specified: true }
+    })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, align: .Start, style: root }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: BAR_H / 2.0, clip_children: true })
+        v.col("panel", ui.Box { w: .Fixed(bar.w), h: .Fixed(bar.h), style: panel }) { mut v =>
+            draw_bar(a, mut v)
+            if a.has_list() { draw_list(a, mut v) }
+        }
+        // Clicking the bar itself does nothing, rather than counting as a click beside it.
+        v.on_click(.Tick)
+        let gap = button.x - bar.x - bar.w
+        if a.side.x > 0.3 && gap > 0.0 {
+            v.spacer("gap", .Fixed(gap), .Fixed(1.0))
+            draw_button(a, button.w, mut v)
+        }
+    }
+    // A click beside the glass is a click elsewhere.
+    v.on_click(.Hide)
+}
+
+priv fn draw_bar(a: blink.App, mut v: ui.View<blink.Msg>) {
+    let clips = a.mode is .Clips
+    let bar = v.style(ui.Style { pad: sides(BAR_PAD) })
+    v.stack("bar", ui.Box { h: .Fixed(BAR_H) }) { mut v =>
+    v.row("line", ui.Box { h: .Fixed(BAR_H), gap: BAR_GAP, align: .Center, style: bar }) { mut v =>
+        v.system_symbol("glass", "magnifyingglass", GLASS_W, 21.0, 1u8, .Color { color: a.shade(0.7) })
+        let clear: Option<ui.Color> = .Some(ui.Color.clear())
+        let typed = v.style(ui.Style {
+            color: .Some(a.shade(if a.field.value.is_empty() { 0.45 } else { 0.95 })), caret_ink: .Some(a.shade(0.95))
+            bg: clear, hover_bg: clear, pressed_bg: clear, border: clear, hover_border: clear, pressed_border: clear
+            font: ui.Font.sized(TEXT_SIZE, ui.FACE_REGULAR), pad: sides(TEXT_PAD)
+        })
+        let hint = if clips { "Search Clipboard" } else if a.hotkey_ok { "Blink Search" } else { "Cmd+Space is used by another app" }
+        v.text_field("query", hint, a.field, ui.FieldSpec { h: .Fixed(TEXT_H), style: typed }) { move c => .Type(move c) }
+        v.on_key(.Up, ui.Mods {}, .Up)
+        v.on_key(.Down, ui.Mods {}, .Down)
+        v.on_key(.Enter, ui.Mods {}, .Open)
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Reveal)
+        v.on_key(.Escape, ui.Mods {}, .Escape)
+    }
+    // The text field keeps the mouse to itself and can't be dragged over, so this lies on top. It
+    // covers the whole bar: a drag that starts on the magnifying glass takes every letter.
+    v.row("mouse", ui.Box { h: .Fixed(BAR_H) }) { mut _v => }
+    v.on_input_masked(ui.InputMask.pointer(), { move e => match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.Press { x: e.x - TEXT_X, shift: e.mods.shift, ns: e.time_ns }) } else { .Pass }
+        .Move => if a.pressing { .Send(.Stretch(e.x - TEXT_X)) } else { .Pass }
+        .Up { .. } => if a.pressing { .Send(.Lift) } else { .Pass }
+        .Cancel => if a.pressing { .Send(.Lift) } else { .Pass }
+        _ => .Pass
+    } })
+    }
+}
+
+/// The round button beside the bar.
+priv fn draw_button(a: blink.App, size: f32, mut v: ui.View<blink.Msg>) {
+    let on = a.mode is .Clips
+    let round = v.style(ui.Style {
+        radius: size / 2.0, bg: .Some(a.shade(if on { 0.1 } else { 0.0 })), hover_bg: .Some(a.shade(0.06))
+        opacity: std.num.clamp(a.side.x * 2.0 - 1.0, 0.0, 1.0)
+    })
+    v.row("clips", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: round }) { mut v =>
+        v.system_symbol("icon", "doc.on.clipboard", 26.0, 19.0, 1u8, .Color { color: a.shade(if on { 0.95 } else { 0.75 }) })
+    }
+    v.on_click(.Clips)
+}
+
+priv fn draw_list(a: blink.App, mut v: ui.View<blink.Msg>) {
+    let list = v.style(ui.Style { pad: ui.Insets { left: PAD, right: PAD, top: 0.0, bottom: 0.0, specified: true } })
+    v.stack("list", ui.Box { h: .Fixed(a.height.to - BAR_H), style: list }) { mut v =>
+        if a.items.len() == 0 {
+            let none = if a.mode is .Files {
+                if a.scanning && a.index.len() == 0 { "Reading your files..." } else { "No Results" }
+            } else if a.clips.len() == 0 { "Screenshots and text you copy will appear here" } else { "No Results" }
+            let empty = v.style(ui.Style { pad: sides(14.0) })
+            let muted = v.style(ui.Style { color: .Some(a.shade(0.6)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+            v.row("none", ui.Box { h: .Fixed(ROW_H), align: .Center, style: empty }) { mut v => v.text("t", none, muted) }
+        } else {
+            // One highlight that glides from row to row, under the rows.
+            let glow = v.style(ui.Style { radius: 20.0, corners: .Squircle, bg: .Some(a.shade(0.06)) })
+            v.col("under", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("down", .Fill, .Fixed(std.num.max(a.mark.x, 0.0)))
+                v.rect("mark", ui.Box { h: .Fixed(ROW_H), style: glow })
+            }
+            v.col("rows", ui.Box { h: .Fill }) { mut v =>
+                for n in 0..a.visible_rows() { draw_row(a, a.first + n, mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_row(a: blink.App, i: u64, mut v: ui.View<blink.Msg>) {
+    let it = a.items[i]
+    let on = i == a.selected
+    let box = v.style(ui.Style {
+        radius: 20.0, corners: .Squircle, pad: sides(12.0)
+        bg: .Some(ui.Color.clear())
+        hover_bg: if on { .None } else { .Some(a.shade(0.025)) }
+    })
+    let name = v.style(ui.Style { color: .Some(a.shade(0.95)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+    let place = v.style(ui.Style { color: .Some(a.shade(0.6)), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), gap: 12.0, align: .Center, style: box }) { mut v =>
+        if it.setup { v.system_symbol("icon", "gearshape", 32.0, 18.0, 1u8, .Color { color: a.shade(0.75) })
+        } else if it.clip is .Some(c) && !it.path.is_empty() { draw_thumb(a, a.clips[c], mut v)
+        } else if it.clip is .Some(_) {
+            let link = it.name.starts_with("http://") || it.name.starts_with("https://")
+            v.system_symbol("icon", if link { "link" } else { "text.alignleft" }, 32.0, 17.0, 1u8, .Color { color: a.shade(0.75) })
+        } else if it.web { v.system_symbol("icon", "globe", 32.0, 20.0, 1u8, .Color { color: a.shade(0.75) })
+        } else if !it.symbol.is_empty() { v.system_symbol("icon", it.symbol, 32.0, 20.0, 1u8, .Color { color: a.shade(0.75) })
+        } else { v.icon("icon", if it.icon.is_empty() { it.path } else { it.icon }, ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: .File, tint: .Native {} }) }
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            v.text_box("name", it.name, .Fill, .Fixed(19.0), name)
+            v.text_box("place", it.place, .Fill, .Fixed(16.0), place)
+        }
+        if it.clip is .Some(c) && !it.path.is_empty() { draw_save(a, i, a.clips[c].saved, mut v) }
+        if on { v.system_symbol("enter", "return", 18.0, 13.0, 1u8, .Color { color: a.shade(0.6) }) }
+    }
+    v.on_click(.Pick(i))
+}
+
+/// The small picture, whole, in a box as wide as every other screenshot's.
+priv fn draw_thumb(a: blink.App, c: blink.Clip, mut v: ui.View<blink.Msg>) {
+    v.row("thumb", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(THUMB_H), align: .Center, justify: .Center }) { mut v =>
+        if c.thumb.is_none() { v.system_symbol("wait", "photo", 26.0, 18.0, 1u8, .Color { color: a.shade(0.5) }); return }
+        let fit = std.num.min(THUMB_W / c.thumb_w, THUMB_H / c.thumb_h)
+        let size = ui.Size { w: std.num.max(c.thumb_w * fit, 4.0), h: std.num.max(c.thumb_h * fit, 4.0) }
+        let frame = v.style(ui.Style { radius: 5.0, clip_children: true })
+        v.stack("frame", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: frame }) { mut v => v.image("picture", size, c.thumb) }
+    }
+}
+
+priv fn draw_save(a: blink.App, i: u64, saved: blink.Saved, mut v: ui.View<blink.Msg>) {
+    let pill = v.style(ui.Style { radius: 13.0, bg: .Some(a.shade(if saved is .Yes { 0.0 } else { 0.08 })), hover_bg: .Some(a.shade(if saved is .Yes { 0.0 } else { 0.16 })) })
+    let ink = v.style(ui.Style { color: .Some(a.shade(if saved is .Yes { 0.6 } else { 0.9 })), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center) })
+    let label = match saved { .No => "Save", .Yes => "Saved", .Failed => "Try Again" }
+    v.row("save", ui.Box { w: .Fixed(74.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: pill }) { mut v =>
+        v.text_box("label", label, .Fill, .Fixed(16.0), ink)
+    }
+    v.on_click(.Save(i))
+}

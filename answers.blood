@@ -1,0 +1,256 @@
+/// Answers worked out from what's typed: sums ("15% of 200") and units ("10 km to miles").
+namespace blink
+
+pub struct Answer {
+    /// What was asked and what comes out, for the list.
+    pub line: str
+    /// The result alone, for the clipboard.
+    pub result: str
+    pub units: bool
+}
+
+priv struct Reader { text: Vec<u8>, at: u64, depth: u64, steps: u64 }
+
+priv fn Reader.skip(mut r: Reader) { while r.at < r.text.len() && r.text[r.at] == ' ' { r.at += 1 } }
+priv fn Reader.peek(mut r: Reader) -> u8 { r.skip(); if r.at < r.text.len() { r.text[r.at] } else { 0u8 } }
+priv fn Reader.take(mut r: Reader, c: u8) -> bool { if r.peek() == c { r.at += 1; true } else { false } }
+
+priv fn is_num(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+/// The next word, or nothing when a word doesn't come next.
+priv fn Reader.word(mut r: Reader) -> str {
+    r.skip()
+    let from = r.at
+    while r.at < r.text.len() && is_alpha(r.text[r.at]) { r.at += 1 }
+    std.text.from_utf8_slice(r.text.view_of()[from..r.at]) ?? ""
+}
+
+/// "1,200.5" as well as "1200.5".
+priv fn Reader.number(mut r: Reader) -> Option<f64> {
+    r.skip()
+    let digits: Vec<u8> = []
+    let dots: u64 = 0
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        if is_num(c) { digits.push(c) }
+        else if c == '.' { dots += 1; digits.push(c) }
+        else if c != ',' || digits.len() == 0 || r.at + 1 >= r.text.len() || !is_num(r.text[r.at + 1]) { break }
+        r.at += 1
+    }
+    if digits.len() == dots || dots > 1 { return .None }
+    if digits[0] == '.' { digits.insert(0, '0') catch { std.NotFound { .. } => return .None } }
+    if digits[digits.len() - 1] == '.' { digits.push('0') }
+    .Some(std.num.parse_f64_bytes(digits) catch { std.Malformed { .. } => return .None })
+}
+
+/// A number, a bracket or a function, with any "^", "%" or "!" after it.
+priv fn Reader.factor(mut r: Reader) -> Option<f64> {
+    r.depth += 1
+    if r.depth > 40 { return .None }
+    defer r.depth -= 1
+    if r.take('-') { return .Some(-(r.factor()?)) }
+    if r.take('+') { return r.factor() }
+    let c = r.peek()
+    let x: f64 = 0.0
+    if c == '(' {
+        r.at += 1
+        x = r.sum()?
+        // A bracket still being typed counts as closed.
+        if !r.take(')') && r.peek() != 0u8 { return .None }
+    } else if is_alpha(c) {
+        let name = r.word()
+        r.steps += 1
+        if name == "pi" { x = std.f64.PI } else if name == "e" { x = std.f64.E } else {
+            if r.peek() != '(' { return .None }
+            let v = r.factor()?
+            x = if name == "sqrt" { std.f64.sqrt(v) } else if name == "abs" { std.f64.abs(v) }
+                else if name == "sin" { std.f64.sin(v) } else if name == "cos" { std.f64.cos(v) } else if name == "tan" { std.f64.tan(v) }
+                else if name == "ln" { std.f64.ln(v) } else if name == "log" { std.f64.log10(v) } else { return .None }
+        }
+    } else { x = r.number()? }
+    while true {
+        if r.take('%') {
+            r.steps += 1
+            x /= 100.0
+            // "15% of 200"
+            let back = r.at
+            if r.word() == "of" { return .Some(x * r.factor()?) }
+            r.at = back
+        } else if r.take('^') { r.steps += 1; return .Some(std.f64.pow(x, r.factor()?)) } else { return .Some(x) }
+    }
+    .Some(x)
+}
+
+priv fn Reader.product(mut r: Reader) -> Option<f64> {
+    let x = r.factor()?
+    while true {
+        if r.take('*') { x *= r.factor()? } else if r.take('/') { x /= r.factor()? }
+        else if r.peek() == '(' { x *= r.factor()? } else { return .Some(x) }
+        r.steps += 1
+    }
+    .Some(x)
+}
+
+priv fn Reader.sum(mut r: Reader) -> Option<f64> {
+    let x = r.product()?
+    while true {
+        let c = r.peek()
+        if c != '+' && c != '-' { return .Some(x) }
+        r.at += 1
+        r.steps += 1
+        let from = r.at
+        let y = r.product()?
+        // "200 + 10%" adds a tenth of the 200, as on a calculator.
+        let part = std.text.from_utf8_slice(r.text.view_of()[from..r.at]) ?? ""
+        if is_percent(part) { y *= x }
+        x = if c == '+' { x + y } else { x - y }
+    }
+    .Some(x)
+}
+
+/// Just a number and a percent sign.
+priv fn is_percent(text: str) -> bool {
+    let t = text.trim()
+    if !t.ends_with("%") { return false }
+    let bytes: [u8] = t
+    for i in 0..bytes.len() - 1 { if !is_num(bytes[i]) && bytes[i] != '.' && bytes[i] != ' ' { return false } }
+    true
+}
+
+/// "2026-12-30" and "30/12/2026" are dates, and "98765-43210" is a phone number.
+priv fn is_code(text: str) -> bool {
+    let marks: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    for c in std.bytes.of_str(text) {
+        if is_num(c) { run += 1; longest = std.num.max(longest, run) } else if c == '-' || c == '/' { marks += 1; run = 0 } else { return false }
+    }
+    marks >= 2 || (marks == 1 && longest >= 5)
+}
+
+/// `x` as people write it: at most ten digits after the point, no zeros at the end, and nothing of
+/// the tiny errors decimals have in a computer.
+pub fn write_number(x: f64) -> str {
+    let size = std.f64.abs(x)
+    let out: str = ""
+    if size != 0.0 && (size >= 1.0e15 || size < 1.0e-6) { std.text.push_f64_sci(mut out, x, 6u8); return out }
+    let whole: u8 = 1u8
+    let top = 10.0
+    while size >= top { whole += 1u8; top *= 10.0 }
+    std.text.push_f64_trimmed(mut out, x, if whole >= 14u8 { 0u8 } else { std.num.min(14u8 - whole, 10u8) })
+    if out == "-0" { "0" } else { out }
+}
+
+/// `number` with commas: every three digits, or 12,34,567 where people count in lakhs.
+pub fn with_commas(number: str, lakhs: bool) -> str {
+    let bytes = std.bytes.of_str(number)
+    let from: u64 = if bytes.len() > 0 && bytes[0] == '-' { 1 } else { 0 }
+    let to = from
+    while to < bytes.len() && is_num(bytes[to]) { to += 1 }
+    if to < bytes.len() && bytes[to] != '.' { return number.clone() }
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        let left = if i < to { to - i } else { 0 }
+        if i > from && i < to && (left == 3 || (left > 3 && if lakhs { left % 2 == 1 } else { left % 3 == 0 })) { out.push(',') }
+        out.push(bytes[i])
+    }
+    std.text.from_utf8(out) ?? number.clone()
+}
+
+/// One unit: its names, what it measures, and how many of the basic unit it is. The last number is
+/// only for temperatures, which don't all start at zero.
+priv struct Unit { names: str, shown: str, of: u8, size: f64, zero: f64 }
+
+priv const UNITS: [(str, str, u8, f64, f64); 50] = [
+    ("km kilometer kilometers kilometre kilometres kms", "km", 1u8, 1000.0, 0.0), ("m meter meters metre metres", "m", 1u8, 1.0, 0.0)
+    ("cm centimeter centimeters centimetre centimetres cms", "cm", 1u8, 0.01, 0.0), ("mm millimeter millimeters millimetre millimetres", "mm", 1u8, 0.001, 0.0)
+    ("mi mile miles", "miles", 1u8, 1609.344, 0.0), ("ft foot feet", "ft", 1u8, 0.3048, 0.0)
+    ("in inch inches", "inches", 1u8, 0.0254, 0.0), ("yd yard yards", "yards", 1u8, 0.9144, 0.0), ("nmi", "nautical miles", 1u8, 1852.0, 0.0)
+    ("kg kilo kilos kilogram kilograms kgs", "kg", 2u8, 1.0, 0.0), ("g gram grams gm gms", "g", 2u8, 0.001, 0.0), ("mg milligram milligrams", "mg", 2u8, 0.000001, 0.0)
+    ("lb lbs pound pounds", "lbs", 2u8, 0.45359237, 0.0), ("oz ounce ounces", "oz", 2u8, 0.028349523125, 0.0), ("st stone stones", "stone", 2u8, 6.35029318, 0.0)
+    ("t tonne tonnes", "tonnes", 2u8, 1000.0, 0.0), ("tola tolas", "tola", 2u8, 0.01166380, 0.0), ("quintal quintals", "quintals", 2u8, 100.0, 0.0)
+    ("c celsius centigrade", "\u{B0}C", 3u8, 1.0, 0.0), ("f fahrenheit", "\u{B0}F", 3u8, 0.5555555555555556, -32.0), ("k kelvin", "K", 3u8, 1.0, -273.15)
+    ("l liter liters litre litres ltr", "litres", 4u8, 1.0, 0.0), ("ml milliliter milliliters millilitre millilitres", "ml", 4u8, 0.001, 0.0)
+    ("gal gallon gallons", "US gallons", 4u8, 3.785411784, 0.0), ("cup cups", "cups", 4u8, 0.2365882365, 0.0), ("pt pint pints", "US pints", 4u8, 0.473176473, 0.0)
+    ("tbsp tablespoon tablespoons", "tbsp", 4u8, 0.01478676478, 0.0), ("tsp teaspoon teaspoons", "tsp", 4u8, 0.00492892159, 0.0)
+    ("b byte bytes", "bytes", 5u8, 1.0, 0.0), ("kb kilobyte kilobytes", "KB", 5u8, 1.0e3, 0.0), ("mb megabyte megabytes", "MB", 5u8, 1.0e6, 0.0)
+    ("gb gigabyte gigabytes", "GB", 5u8, 1.0e9, 0.0), ("tb terabyte terabytes", "TB", 5u8, 1.0e12, 0.0), ("mib", "MiB", 5u8, 1048576.0, 0.0), ("gib", "GiB", 5u8, 1073741824.0, 0.0)
+    ("s sec secs second seconds", "seconds", 6u8, 1.0, 0.0), ("min mins minute minutes", "minutes", 6u8, 60.0, 0.0), ("h hr hrs hour hours", "hours", 6u8, 3600.0, 0.0)
+    ("day days", "days", 6u8, 86400.0, 0.0), ("week weeks", "weeks", 6u8, 604800.0, 0.0), ("year years", "years", 6u8, 31557600.0, 0.0), ("ms millisecond milliseconds", "ms", 6u8, 0.001, 0.0)
+    ("kmh kmph kph", "km/h", 7u8, 0.2777777777777778, 0.0), ("mph", "mph", 7u8, 0.44704, 0.0), ("knot knots", "knots", 7u8, 0.5144444444444445, 0.0)
+    ("sqft", "sq ft", 8u8, 0.09290304, 0.0), ("sqm", "sq m", 8u8, 1.0, 0.0), ("acre acres", "acres", 8u8, 4046.8564224, 0.0)
+    ("hectare hectares ha", "hectares", 8u8, 10000.0, 0.0), ("bigha bighas", "bigha", 8u8, 2529.285264, 0.0)
+]
+
+/// What each unit turns into when nothing else is asked for.
+priv const USUAL: [(str, str); 28] = [
+    ("km", "mi"), ("m", "ft"), ("cm", "in"), ("mm", "in"), ("mi", "km"), ("ft", "m"), ("in", "cm"), ("yd", "m"), ("kg", "lb"), ("g", "oz")
+    ("lb", "kg"), ("oz", "g"), ("c", "f"), ("f", "c"), ("k", "c"), ("l", "gal"), ("ml", "cup"), ("gal", "l"), ("cup", "ml"), ("mb", "gb"), ("gb", "mb")
+    ("tb", "gb"), ("h", "min"), ("day", "h"), ("kmh", "mph"), ("mph", "kmh"), ("sqft", "sqm"), ("sqm", "sqft")
+]
+
+priv fn find_unit(name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..UNITS.len() { for n in UNITS[i].0.split(" ") { if n == name { return .Some(i) } } }
+    .None
+}
+
+/// "10 km to miles", "72f in c", "5 feet".
+priv fn convert(text: [u8]) -> Option<blink.Answer> {
+    let r = Reader { text: text.to_vec(), at: 0, depth: 0, steps: 0 }
+    let minus = r.take('-')
+    let x = r.number()?
+    if minus { x = -x }
+    let from = find_unit(r.word())?
+    let asked = false
+    let joint = r.word()
+    let to: Option<u64> = .None
+    if joint.is_empty() {
+        if r.take('=') { asked = true } else {
+            if r.peek() != 0u8 { return .None }
+            for (a, b) in USUAL { if find_unit(a) == .Some(from) { to = find_unit(b) } }
+        }
+    } else if joint == "to" || joint == "in" || joint == "into" || joint == "as" { asked = true } else { return .None }
+    if asked { to = find_unit(r.word()); if r.peek() != 0u8 { return .None } }
+    let into = to?
+    let (_, shown_a, of_a, size_a, zero_a) = UNITS[from]
+    let (_, shown_b, of_b, size_b, zero_b) = UNITS[into]
+    if of_a != of_b || from == into { return .None }
+    let y = (x + zero_a) * size_a / size_b - zero_b
+    // Four digits after the point, or four that aren't zero.
+    let small = std.f64.abs(y) < 0.01 && y != 0.0
+    let result: str = ""
+    if small { std.text.push_f64_trimmed(mut result, y, 10u8) } else { std.text.push_f64_trimmed(mut result, y, 4u8) }
+    let gap = if of_a == 3u8 { "" } else { " " }
+    .Some(blink.Answer { line: "${write_number(x)}$gap$shown_a = $result$gap$shown_b", result: "$result$gap$shown_b", units: true })
+}
+
+/// The answer to `text`, if it's a sum or a unit to convert.
+pub fn answer(text: str, lakhs: bool) -> Option<blink.Answer> {
+    let clean = text.trim().replace("\u{D7}", "*").replace("\u{F7}", "/").replace("\u{2212}", "-").replace("\u{B0}", "")
+    if clean.is_empty() || clean.len > 200 || is_code(clean) { return .None }
+    let low = std.text.ascii_lower_str(clean)
+    let bytes = std.bytes.of_str(low)
+    // "5 x 4"
+    for i in 1..bytes.len() {
+        if bytes[i] != 'x' { continue }
+        let before = i - 1
+        while before > 0 && bytes[before] == ' ' { before -= 1 }
+        let after = i + 1
+        while after < bytes.len() && bytes[after] == ' ' { after += 1 }
+        if (is_num(bytes[before]) || bytes[before] == ')') && after < bytes.len() && (is_num(bytes[after]) || bytes[after] == '(') { bytes[i] = '*' }
+    }
+    if convert(bytes) is .Some(a) { return .Some(move a) }
+    let r = Reader { text: bytes.clone(), at: 0, depth: 0, steps: 0 }
+    if r.take('=') { r.steps += 1 }
+    let x = r.sum()?
+    // A number by itself is a search for a file.
+    if r.take('=') { r.steps += 1 }
+    if r.peek() != 0u8 || r.steps == 0 || !std.f64.is_finite(x) { return .None }
+    let digits = false
+    for c in bytes { if is_num(c) { digits = true } }
+    if !digits { return .None }
+    let result = write_number(x)
+    .Some(blink.Answer { line: with_commas(result, lakhs), result: move result, units: false })
+}

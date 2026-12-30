@@ -1,0 +1,117 @@
+/// The in-memory file index: flat arrays, one row per file, no per-file allocation.
+/// A parent's row always comes before its children, so one forward pass visits folders first.
+namespace blink
+
+pub const NO_PARENT: u32 = 0xFFFF_FFFFu32
+
+/// What a row is, which decides its ranking bonus and its icon.
+@derive(Copy, Eq, Show)
+pub enum Kind { File, Folder, App }
+
+@derive(Copy)
+pub struct Row {
+    pub name_off: u32
+    pub name_len: u32
+    /// The searchable form in `keys`/`starts`: lowercase, separators removed.
+    pub key_off: u32
+    pub key_len: u32
+    pub parent: u32
+    /// Seconds since 1970, or 0 when unknown.
+    pub mtime: u32
+    /// Which characters the key contains (`char_bit`), to reject most rows without comparing.
+    pub mask: u64
+    pub kind: blink.Kind
+    pub depth: u8
+}
+
+pub struct Index {
+    pub names: Vec<u8> = []
+    pub keys: Vec<u8> = []
+    /// 1 where a word starts in `keys`, else 0.
+    pub starts: Vec<u8> = []
+    pub rows: Vec<blink.Row> = []
+}
+
+/// One bit per letter and digit; every other byte shares the last bits.
+@inline
+pub fn char_bit(c: u8) -> u64 {
+    if c >= 'a' && c <= 'z' { 1u64 << (c - 'a').to_u64() }
+    else if c >= '0' && c <= '9' { 1u64 << (26u64 + (c - '0').to_u64()) }
+    else { 1u64 << (36u64 + (c & 15u8).to_u64()) }
+}
+
+@inline
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+@inline
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Appends the searchable form of `name`, marking where words start: after a separator,
+/// at a camelCase hump, and where letters and digits meet. Returns the characters it holds.
+pub fn push_key(name: [u8], mut keys: Vec<u8>, mut starts: Vec<u8>) -> u64 {
+    let mask: u64 = 0
+    let prev: u8 = ' '
+    for i in 0..name.len() {
+        let c = name[i]
+        let word = is_upper(c) || is_lower(c) || is_digit(c) || c >= 128u8
+        if word {
+            let next_lower = i + 1 < name.len() && is_lower(name[i + 1])
+            let hump = is_upper(c) && (is_lower(prev) || (is_upper(prev) && next_lower))
+            let sep = !(is_upper(prev) || is_lower(prev) || is_digit(prev) || prev >= 128u8)
+            let turn = is_digit(c) != is_digit(prev)
+            let low = if is_upper(c) { c + 32u8 } else { c }
+            keys.push(low)
+            starts.push(if sep || hump || turn { 1u8 } else { 0u8 })
+            mask |= char_bit(low)
+        }
+        prev = c
+    }
+    mask
+}
+
+/// Adds one row and returns its number.
+pub fn Index.add(mut ix: blink.Index, name: [u8], parent: u32, kind: blink.Kind, mtime: u32) -> u32 {
+    let name_off = ix.names.len().to_u32()
+    ix.names.push_bytes(name)
+    let key_off = ix.keys.len()
+    // "Safari.app" is searched and shown as "Safari".
+    let shown = if kind is .App && name.len() > 4 { name[0..name.len() - 4] } else { name }
+    let mask = push_key(shown, mut ix.keys, mut ix.starts)
+    let depth = if parent == NO_PARENT { 0u8 } else {
+        let d = ix.rows[parent.to_u64()].depth
+        if d < 255u8 { d + 1u8 } else { d }
+    }
+    ix.rows.push(blink.Row {
+        name_off, name_len: name.len().to_u32()
+        key_off: key_off.to_u32(), key_len: (ix.keys.len() - key_off).to_u32()
+        parent, mtime, mask, kind, depth
+    })
+    (ix.rows.len() - 1).to_u32()
+}
+
+pub fn Index.len(ix: blink.Index) -> u64 { ix.rows.len() }
+
+/// The file's own name; for a root, its whole path.
+pub fn Index.name(ix: blink.Index, row: u32) -> [u8] from { ix } {
+    let r = ix.rows[row.to_u64()]
+    ix.names.view_of()[r.name_off.to_u64()..(r.name_off + r.name_len).to_u64()]
+}
+
+/// The absolute path of `row`, built by walking up to its root.
+pub fn Index.path(ix: blink.Index, row: u32) -> Vec<u8> {
+    let chain: Vec<u32> = []
+    let at = row
+    while at != NO_PARENT {
+        chain.push(at)
+        at = ix.rows[at.to_u64()].parent
+    }
+    let out: Vec<u8> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if out.len() > 0 { out.push('/') }
+        out.push_bytes(ix.name(chain[i]))
+    }
+    out
+}

@@ -1,0 +1,28 @@
+Package {
+    name: "blink"
+    version: "1.0.0"
+    entry: "blink.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    // Blink has no C code of its own. This lets it open folders through the system library and call
+    // the macOS classes and methods that `native.blood` names.
+    ffi: Ffi {
+        symbols: [
+            "NSApplication", "NSView", "NSColor", "NSString", "NSPasteboard", "NSGlassEffectView", "NSGlassEffectContainerView"
+            "sharedApplication", "windows", "firstObject", "contentView", "invalidateShadow", "setHasShadow:", "alloc", "initWithFrame:"
+            "setFrame:", "setAlphaValue:", "setHidden:", "addSubview:", "addSubview:positioned:relativeTo:", "setContentView:"
+            "setSpacing:", "setCornerRadius:", "setTintColor:", "colorWithSRGBRed:green:blue:alpha:", "generalPasteboard"
+            "changeCount", "accessBehavior", "types", "containsObject:", "stringWithUTF8String:", "NSData", "dataWithContentsOfFile:"
+            "writeToFile:atomically:", "dataForType:", "setData:forType:", "clearContents", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop"
+            "UTF8String", "NSBundle", "bundleWithPath:", "bundleIdentifier", "objectForInfoDictionaryKey:", "pathsForResourcesOfType:inDirectory:"
+            "NSDictionary", "dictionaryWithContentsOfFile:", "objectForKey:", "allKeys", "count", "objectAtIndex:", "NSArray", "arrayWithObject:"
+            "DCSCopyTextDefinition", "MDQueryCreate", "MDQuerySetSearchScope", "MDQueryExecute", "MDQueryGetResultCount"
+            "MDQueryGetResultAtIndex", "MDItemCopyAttribute", "CFRelease"
+        ]
+        macos: Link { frameworks: ["AppKit", "CoreServices"] }
+    }
+}

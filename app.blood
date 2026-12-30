@@ -1,0 +1,601 @@
+/// The window's state and what each key does. Work that touches the system is only queued here
+/// (`App.asks`); `main` carries it out, so everything in this file can be tested without a screen.
+namespace blink
+
+pub const RESULTS: u64 = 30
+pub const VISIBLE: u64 = 8
+/// Cmd+Space, and Option+Space for when another app holds the first.
+pub const HOTKEY: u32 = 1u32
+pub const HOTKEY_SPARE: u32 = 2u32
+/// The clipboard history keeps this many texts, none longer than `CLIP_BYTES`.
+pub const CLIPS: u64 = 100
+pub const CLIP_BYTES: u64 = 200_000
+/// A summon rescans the disk unless the last scan is newer than this.
+priv const FRESH_NS: u64 = 2_000_000_000
+/// How long typing has to pause before files are searched for what's inside them.
+priv const PAUSE_NS: u64 = 180_000_000
+/// While an app opens, macOS may hand focus back and forth; that isn't the user clicking away.
+priv const SETTLE_NS: u64 = 1_000_000_000
+
+pub enum Ask { Scan, Open(str), Reveal(str), Copy(str), CopyPicture(str), Thumb(str), DropThumb(ui.ImageId), SaveShot(str), Look(str), ReadClipboard, ClipboardSettings, Quit }
+
+pub enum Msg {
+    Type(ui.FieldChange)
+    /// The mouse went down in the bar, `x` from where the text starts. Two quick ones take a word,
+    /// three take everything, and Shift stretches what's selected.
+    Press { x: f32, shift: bool, ns: u64 }
+    /// It moved while held down.
+    Stretch(f32)
+    Lift
+    Up
+    Down
+    Open
+    Reveal
+    Copy
+    Pick(u64)
+    /// Copies the screenshot in this row to Downloads.
+    Save(u64)
+    /// Switches between files and the clipboard.
+    Clips
+    /// Searches the web for what's typed.
+    Web
+    Escape
+    Toggle
+    Hide
+    Focus(bool)
+    Tick
+    Quit
+}
+
+pub struct Item {
+    pub name: str
+    /// The folder it's in, with the home folder written "~".
+    pub place: str
+    pub path: str
+    pub kind: blink.Kind
+    /// Its number in `App.clips`, when it's a copied text.
+    pub clip: Option<u64> = .None
+    /// The web search; `path` is its address.
+    pub web: bool = false
+    /// The row that opens the clipboard permission.
+    pub setup: bool = false
+    /// Drawn instead of a file's icon.
+    pub symbol: str = ""
+    /// The file whose icon it shows, when `path` is an address and not a file.
+    pub icon: str = ""
+    /// The answer of a sum: choosing the row copies it.
+    pub copies: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Files, Clips }
+
+@derive(Copy, Eq, Show)
+pub enum Saved { No, Yes, Failed }
+
+/// One copied text, or one screenshot, and when it was copied, in Unix seconds.
+pub struct Clip {
+    pub text: str
+    pub at: u32
+    /// The screenshot's file, or empty for text.
+    pub image: str = ""
+    pub thumb: ui.ImageId = ui.ImageId.none()
+    /// The small picture's size, then the real one's, in pixels.
+    pub thumb_w: f32 = 0.0
+    pub thumb_h: f32 = 0.0
+    pub wide: u32 = 0u32
+    pub high: u32 = 0u32
+    pub saved: blink.Saved = .No
+}
+
+pub struct App {
+    pub home: str
+    pub field: ui.TextField = ui.TextField {}
+    /// The mouse is held down in the bar.
+    pub pressing: bool = false
+    /// The window's own number, for measuring text.
+    pub host: u64 = 0
+    pub index: blink.Index = blink.Index {}
+    pub panes: blink.Panes = blink.Panes {}
+    /// Numbers are written 12,34,567 here.
+    pub lakhs: bool = false
+    /// When to look inside files and in the dictionary, or 0.
+    pub look_ns: u64 = 0
+    /// What the last such look was for, and what it found.
+    priv found_for: str = ""
+    priv found: Vec<str> = []
+    priv meaning: str = ""
+    pub items: Vec<blink.Item> = []
+    pub selected: u64 = 0
+    /// The first result on screen; the list follows the selection.
+    pub first: u64 = 0
+    pub shown: bool = true
+    priv had_focus: bool = false
+    priv shown_ns: u64 = 0
+    pub scanning: bool = false
+    pub scanned_ns: u64 = 0
+    pub hotkey_ok: bool = true
+    pub now: u32 = 0
+    /// Whether macOS is in dark mode.
+    pub dark: bool = true
+    pub asks: Vec<blink.Ask> = []
+    pub mode: blink.Mode = .Files
+    /// Newest first. Texts are only in memory: quitting forgets them.
+    pub clips: Vec<blink.Clip> = []
+    pub access: blink.Access = .Unasked
+    /// Where the window goes; asked again each time it's summoned.
+    pub origin: Option<ui.app.Point> = .None
+    /// macOS "Reduce motion" is on, so everything moves at once.
+    pub calm: bool = false
+    /// 0 hidden, 1 fully there.
+    pub presence: blink.Spring = blink.Spring.at(0.0, 0.32, 0.22)
+    pub height: blink.Spring = blink.Spring.at(BAR_H, 0.38, 0.24)
+    /// The clipboard button: 0 melted into the bar, 1 beside it.
+    pub side: blink.Spring = blink.Spring.at(0.0, 0.5, 0.3)
+    /// The top of the highlight in the list.
+    pub mark: blink.Spring = blink.Spring.at(0.0, 0.24, 0.12)
+}
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "(unreadable name)" }
+
+/// `path` with the home folder written "~" and iCloud's folder by its usual name.
+pub fn short_path(path: str, home: str) -> str {
+    let cloud = "$home/Library/Mobile Documents/com~apple~CloudDocs"
+    if path.starts_with(cloud) { return std.text.concat("iCloud Drive", path[cloud.len()..path.len()]) }
+    if path == home || path.starts_with("$home/") { return std.text.concat("~", path[home.len()..path.len()]) }
+    path.clone()
+}
+
+/// The first words of a copied text on one line.
+priv fn preview(text: str) -> str {
+    let out: Vec<u8> = []
+    let gap = false
+    let bytes: [u8] = text
+    for c in bytes {
+        if c <= 32u8 { gap = out.len() > 0; continue }
+        // Stop only between characters, never inside one.
+        if out.len() > 160 && (c < 128u8 || c >= 192u8) { break }
+        if gap { out.push(' '); gap = false }
+        out.push(c)
+    }
+    if out.len() == 0 { "(blank text)" } else { text_of(out) }
+}
+
+/// Characters, not bytes: "é" is one.
+priv fn letters(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if c < 128u8 || c >= 192u8 { n += 1 } }
+    n
+}
+
+priv fn ago(seconds: u32) -> str {
+    if seconds < 60u32 { "Just now" }
+    else if seconds < 3600u32 { "${seconds / 60u32} min ago" }
+    else if seconds < 86_400u32 { "${seconds / 3600u32} h ago" }
+    else { "${seconds / 86_400u32} d ago" }
+}
+
+/// Adds a copied text on top. Copying the same text again only moves it up.
+pub fn App.add_clip(mut a: blink.App, text: str) needs { std.tasks.Tasks } {
+    if text.len == 0 || text.len > CLIP_BYTES { return }
+    for i in 0..a.clips.len() {
+        if a.clips[i].text == text { let _ = a.clips.remove(i) catch { std.NotFound { .. } => return }; break }
+    }
+    a.clips.insert(0, blink.Clip { text: text.clone(), at: a.now }) catch { std.NotFound { .. } => return }
+    // Only texts are counted. Screenshots stay until the restart.
+    let texts: u64 = 0
+    let last: u64 = 0
+    for i in 0..a.clips.len() { if a.clips[i].image.is_empty() { texts += 1; last = i } }
+    if texts > CLIPS { let _ = a.clips.remove(last) catch { std.NotFound { .. } => return } }
+    if a.mode is .Clips { a.refresh(true) }
+}
+
+/// Matches the history to the screenshots now in the folder, newest first. When `fresh`, the
+/// newest one is also put on the clipboard, ready to paste.
+pub fn App.take_shots(mut a: blink.App, shots: [blink.Shot], fresh: bool) needs { std.tasks.Tasks } {
+    let changed = false
+    let i: u64 = 0
+    while i < a.clips.len() {
+        let gone = !a.clips[i].image.is_empty()
+        for s in shots { if s.path == a.clips[i].image { gone = false } }
+        if gone {
+            if !a.clips[i].thumb.is_none() { a.asks.push(.DropThumb(a.clips[i].thumb)) }
+            let _ = a.clips.remove(i) catch { std.NotFound { .. } => return }
+            changed = true
+        } else { i += 1 }
+    }
+    let newest: str = ""
+    for s in shots {
+        let known = false
+        let at = a.clips.len()
+        for c in 0..a.clips.len() {
+            if a.clips[c].image == s.path { known = true; break }
+            if at == a.clips.len() && a.clips[c].at <= s.at { at = c }
+        }
+        if known { continue }
+        a.clips.insert(at, blink.Clip { text: "", at: s.at, image: s.path.clone() }) catch { std.NotFound { .. } => return }
+        a.asks.push(.Thumb(s.path.clone()))
+        if newest.is_empty() { newest = s.path.clone() }
+        changed = true
+    }
+    if fresh && !newest.is_empty() { a.asks.push(.CopyPicture(newest)) }
+    if changed && a.mode is .Clips { a.refresh(true) }
+}
+
+/// Takes the small picture for the screenshot at `path`. Returns whether it's still wanted.
+pub fn App.take_thumb(mut a: blink.App, path: str, id: ui.ImageId, w: f32, h: f32, wide: u32, high: u32) -> bool needs { std.tasks.Tasks } {
+    for i in 0..a.clips.len() {
+        if a.clips[i].image != path { continue }
+        a.clips[i].thumb = id
+        a.clips[i].thumb_w = w
+        a.clips[i].thumb_h = h
+        a.clips[i].wide = wide
+        a.clips[i].high = high
+        if a.mode is .Clips { a.refresh(true) }
+        return true
+    }
+    false
+}
+
+pub fn App.note_saved(mut a: blink.App, path: str, ok: bool) {
+    for i in 0..a.clips.len() { if a.clips[i].image == path { a.clips[i].saved = if ok { .Yes } else { .Failed } } }
+}
+
+priv fn title(c: blink.Clip) -> str { if c.image.is_empty() { preview(c.text) } else { stem(c.image) } }
+
+priv fn App.list_clips(mut a: blink.App) needs { std.tasks.Tasks } {
+    let order: Vec<u64> = []
+    if a.field.value.trim().is_empty() {
+        for i in 0..a.clips.len() { order.push(i) }
+    } else {
+        // The same typo-tolerant search as for files.
+        let ix = blink.Index {}
+        let root = ix.add("clips", NO_PARENT, .Folder, 0u32)
+        for c in a.clips { let _ = ix.add(title(c), root, .File, c.at) }
+        for h in search(ix, a.field.value, RESULTS, a.now) { order.push(h.row.to_u64() - 1) }
+    }
+    for i in order {
+        let c = a.clips[i]
+        let n = letters(c.text)
+        let size = if !c.image.is_empty() { if c.wide > 0u32 { "${c.wide} \u{D7} ${c.high}" } else { "Picture" } }
+            else if n == 1 { "1 character" } else { "$n characters" }
+        a.items.push(blink.Item {
+            name: title(c), place: "${ago(a.now - std.num.min(c.at, a.now))}  ·  $size", path: c.image.clone(), kind: .File, clip: .Some(i)
+        })
+    }
+    if a.access is .Refused && a.field.value.trim().is_empty() {
+        a.items.push(blink.Item {
+            name: "Let Blink keep the text you copy", place: "Opens System Settings. Choose Allow for Blink.", path: "", kind: .File, setup: true
+        })
+    }
+}
+
+/// The address that searches the web for `text`.
+pub fn web_address(text: str) -> str {
+    let out: str = "https://www.google.com/search?q="
+    std.enc.push_percent(mut out, text, .Component)
+    out
+}
+
+/// Runs the search again, keeping the selected file selected when `keep_row` asks for it.
+pub fn App.refresh(mut a: blink.App, keep_row: bool) needs { std.tasks.Tasks } {
+    let old: str = if keep_row && a.selected < a.items.len() { a.items[a.selected].path.clone() } else { "" }
+    let old_name: str = if keep_row && a.selected < a.items.len() { a.items[a.selected].name.clone() } else { "" }
+    a.items.clear()
+    a.selected = 0
+    a.first = 0
+    if a.mode is .Clips {
+        a.list_clips()
+        for i in 0..a.items.len() { if keep_row && a.items[i].path == old && a.items[i].name == old_name { a.selected = i; break } }
+        a.follow()
+        a.aim()
+        return
+    }
+    a.list_files()
+    for i in 0..a.items.len() { if !old.is_empty() && a.items[i].path == old { a.selected = i; break } }
+    a.add_web(old)
+    a.follow()
+    a.aim()
+}
+
+/// Everything `App.field` may mean, best first. Apps come before files, as they're wanted most. A
+/// page of System Settings comes before both only when its whole name was typed.
+priv fn App.list_files(mut a: blink.App) needs { std.tasks.Tasks } {
+    let typed = a.field.value.trim().clone()
+    if typed.is_empty() { return }
+    if answer(typed, a.lakhs) is .Some(x) {
+        a.items.push(blink.Item {
+            name: x.line.clone(), place: "${if x.units { "Conversion" } else { "Calculator" }}  ·  Enter copies ${x.result}", path: "", kind: .File
+            symbol: if x.units { "arrow.left.arrow.right" } else { "equal" }, copies: x.result.clone()
+        })
+    }
+    let looked = a.found_for == typed
+    if looked && !a.meaning.is_empty() { a.add_meaning() }
+    let key: Vec<u8> = []
+    let starts: Vec<u8> = []
+    let _ = push_key(typed, mut key, mut starts)
+    let hits = search(a.index, typed, RESULTS, a.now)
+    let spots = a.panes.find(typed)
+    let same = false
+    let sure: u64 = 0
+    let apps: u64 = 0
+    let named = false
+    for i in 0..hits.len() {
+        if a.index.rows[hits[i].row.to_u64()].kind is .App {
+            if apps == i { apps += 1; if sure == i && hits[i].fit is .Sure { sure += 1 } }
+            if is_same_name(row_key(a.index, hits[i].row), key) { same = true }
+        } else if hits[i].fit != .Guess && hits[i].typos == 0 { named = true }
+    }
+    // "plan" may resemble a page, but not when a file is called that.
+    let loose = !named || is_shortened(key)
+    if !same { a.add_spots(spots, .Page, 1) }
+    a.add_hits(hits, 0, sure)
+    if same { a.add_spots(spots, .Page, 1) }
+    a.add_spots(spots, .PageStart, 3)
+    a.add_spots(spots, .PageWord, 2)
+    a.add_spots(spots, .Named, 2)
+    a.add_hits(hits, sure, apps)
+    if loose { a.add_spots(spots, .PageLike, 2) }
+    if !named { a.add_spots(spots, .Option, 3); a.add_spots(spots, .Word, 2) }
+    // The best two files, some options, two more files: every kind is on the first screen.
+    a.add_hits(hits, apps, apps + 2)
+    if named { a.add_spots(spots, .Option, 3) }
+    a.add_hits(hits, apps + 2, apps + 4)
+    if named { a.add_spots(spots, .Word, 3) }
+    a.add_hits(hits, apps + 4, hits.len())
+    if !looked { return }
+    for p in a.found {
+        let known = false
+        for it in a.items { if it.path == p { known = true } }
+        if known { continue }
+        let cut: u64 = 0
+        for i in 0..p.len() { if std.bytes.of_str(p)[i] == '/' { cut = i } }
+        a.items.push(blink.Item {
+            name: p[cut + 1..p.len()].clone(), place: "Contains \"$typed\"  ·  ${short_path(p[0..cut].clone(), a.home)}", path: p.clone(), kind: .File
+        })
+    }
+}
+
+priv fn App.add_hits(mut a: blink.App, hits: [blink.Hit], from: u64, to: u64) {
+    for i in from..std.num.max(std.num.min(to, hits.len()), from) {
+        let r = a.index.rows[hits[i].row.to_u64()]
+        let full = text_of(a.index.name(hits[i].row))
+        let name = if r.kind is .App { full[0..full.len() - 4].clone() } else { full }
+        let place = short_path(text_of(a.index.path(r.parent)), a.home)
+        a.items.push(blink.Item { name: move name, place: move place, path: text_of(a.index.path(hits[i].row)), kind: r.kind })
+    }
+}
+
+/// Adds the first `most` places in System Settings that were found `how`.
+priv fn App.add_spots(mut a: blink.App, spots: [blink.Spot], how: blink.Way, most: u64) {
+    let n: u64 = 0
+    for s in spots {
+        if s.how != how || n == most { continue }
+        let p = a.panes.places[s.place.to_u64()]
+        a.items.push(blink.Item {
+            name: p.title.clone(), place: if p.page.is_empty() { "System Settings" } else { "System Settings  ·  ${p.page}" }
+            path: p.link.clone(), kind: .File, icon: p.icon.clone()
+        })
+        n += 1
+    }
+}
+
+/// The word to explain in "define word", "meaning of word" and "word meaning", or nothing.
+pub fn asked_word(text: str) -> str {
+    let low = std.text.ascii_lower_str(text.trim())
+    let word: str = ""
+    for start in ["define ", "definition of ", "meaning of "] { if low.starts_with(start) { word = low[start.len()..low.len()].trim().clone() } }
+    for end in [" meaning", " definition"] { if word.is_empty() && low.ends_with(end) { word = low[0..low.len() - end.len()].trim().clone() } }
+    word
+}
+
+/// The dictionary's answer: the word and how it's said, then what it means.
+priv fn App.add_meaning(mut a: blink.App) {
+    let word = asked_word(a.field.value)
+    let bytes = std.bytes.of_str(a.meaning)
+    let bars: u64 = 0
+    let cut: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == '|' && bars < 2 { bars += 1; if bars == 2 { cut = i + 1 } } }
+    let link: str = "dict://"
+    std.enc.push_percent(mut link, word, .Component)
+    a.items.push(blink.Item {
+        name: if cut > 0 { preview(a.meaning[0..cut - 1]) } else { word.clone() }, place: preview(a.meaning[cut..a.meaning.len()])
+        path: move link, kind: .File, symbol: "character.book.closed"
+    })
+}
+
+/// Asks for a look inside files once typing has paused.
+pub fn App.look(mut a: blink.App, now_ns: u64) {
+    if a.look_ns == 0 || now_ns < a.look_ns { return }
+    a.look_ns = 0
+    let typed = a.field.value.trim()
+    // A sum has its answer already.
+    if a.shown && a.mode is .Files && letters(typed) >= 3 && a.found_for != typed && answer(typed, a.lakhs) is .None { a.asks.push(.Look(typed.clone())) }
+}
+
+/// Takes what a look for `text` found, unless something else has been typed since.
+pub fn App.take_found(mut a: blink.App, text: str, move files: Vec<str>, move meaning: str) needs { std.tasks.Tasks } {
+    if a.mode is .Clips || a.field.value.trim() != text { return }
+    a.found_for = text.clone()
+    a.found = move files
+    a.meaning = move meaning
+    // A meaning that was asked for goes on top, chosen, unless another row already is.
+    a.refresh(a.meaning.is_empty() || a.selected > 0)
+}
+
+pub fn App.take_panes(mut a: blink.App, move panes: blink.Panes, lakhs: bool) needs { std.tasks.Tasks } {
+    a.panes = move panes
+    a.lakhs = lakhs
+    a.refresh(true)
+}
+
+/// Offers the web after the files, but always on the first screen; alone when no file fits.
+priv fn App.add_web(mut a: blink.App, old: str) {
+    let typed = a.field.value.trim()
+    if typed.is_empty() || a.index.len() == 0 { return }
+    let at = std.num.min(a.items.len(), VISIBLE - 1)
+    let address = web_address(typed)
+    let again = address == old
+    let row = blink.Item { name: "Search the web for \"$typed\"", place: "Google  ·  Cmd+B", path: move address, kind: .File, web: true }
+    a.items.insert(at, move row) catch { std.NotFound { .. } => return }
+    if again { a.selected = at } else if a.selected >= at && a.items.len() > at + 1 { a.selected += 1 }
+}
+
+priv fn App.follow(mut a: blink.App) {
+    if a.selected < a.first { a.first = a.selected }
+    if a.selected >= a.first + VISIBLE { a.first = a.selected + 1 - VISIBLE }
+}
+
+/// Takes a finished scan.
+pub fn App.take_index(mut a: blink.App, move ix: blink.Index, now_ns: u64) needs { std.tasks.Tasks } {
+    a.index = move ix
+    a.scanning = false
+    a.scanned_ns = now_ns
+    a.refresh(true)
+}
+
+priv fn App.ask_scan(mut a: blink.App) {
+    if !a.scanning { a.scanning = true; a.asks.push(.Scan) }
+}
+
+pub fn App.show(mut a: blink.App, now_ns: u64) needs { std.tasks.Tasks } {
+    a.shown = true
+    a.shown_ns = now_ns
+    a.had_focus = false
+    // Placed again on whichever screen is in use now.
+    a.origin = .None
+    if a.mode is .Clips { a.mode = .Files; a.field.set("") }
+    a.field.select_all()
+    a.refresh(true)
+    if a.scanned_ns == 0 || now_ns > a.scanned_ns + FRESH_NS { a.ask_scan() }
+    a.aim()
+}
+
+pub fn App.hide(mut a: blink.App) { a.shown = false; a.pressing = false; a.field.release(); a.aim() }
+
+priv fn App.switch_to(mut a: blink.App, mode: blink.Mode) needs { std.tasks.Tasks } {
+    a.mode = mode
+    a.field.set("")
+    a.refresh(false)
+    // The first look is what makes macOS ask for permission, so it waits until it's wanted.
+    if mode is .Clips && a.access is .Unasked { a.asks.push(.ReadClipboard) }
+}
+
+priv fn App.copy_of(a: blink.App, clip: u64) -> blink.Ask {
+    let c = a.clips[clip]
+    if c.image.is_empty() { .Copy(c.text.clone()) } else { .CopyPicture(c.image.clone()) }
+}
+
+/// Opens, reveals or copies the selected item.
+priv fn App.choose(mut a: blink.App, reveal: bool) {
+    if a.selected >= a.items.len() { return }
+    let it = a.items[a.selected]
+    let ask: blink.Ask = if it.setup { .ClipboardSettings } else if !it.copies.is_empty() { .Copy(it.copies.clone()) }
+        else if it.clip is .Some(i) { if reveal && !it.path.is_empty() { .Open(it.path.clone()) } else { a.copy_of(i) } }
+        else if reveal && !it.web && it.icon.is_empty() && it.symbol.is_empty() { .Reveal(it.path.clone()) } else { .Open(it.path.clone()) }
+    a.asks.push(move ask)
+    a.hide()
+}
+
+pub fn App.update(mut a: blink.App, move msg: blink.Msg, now_ns: u64) needs { std.tasks.Tasks } {
+    match move msg {
+        .Type(change) => if a.field.apply_change(change) is .Changed { a.refresh(false); a.look_ns = now_ns + PAUSE_NS }
+        .Press { x, shift, ns } => {
+            a.pressing = true
+            a.point(ui.engine.EV_DOWN, x, shift, ns)
+        }
+        .Stretch(x) => a.point(ui.engine.EV_MOVE, x, false, now_ns)
+        .Lift => { a.pressing = false; a.field.release() }
+        .Up => if a.selected > 0 { a.selected -= 1; a.follow(); a.aim() }
+        .Down => if a.selected + 1 < a.items.len() { a.selected += 1; a.follow(); a.aim() }
+        .Open => a.choose(false)
+        .Reveal => a.choose(true)
+        .Copy => if a.selected < a.items.len() {
+            let it = a.items[a.selected]
+            if it.setup { return }
+            a.asks.push(if it.clip is .Some(i) { a.copy_of(i) } else { .Copy(if it.copies.is_empty() { it.path.clone() } else { it.copies.clone() }) })
+            a.hide()
+        }
+        .Pick(i) => if i < a.items.len() { a.selected = i; a.choose(false) }
+        // The window stays, to save more than one.
+        .Save(i) => if i < a.items.len() && a.items[i].clip is .Some(c) && !a.clips[c].image.is_empty() && a.clips[c].saved != .Yes {
+            a.selected = i
+            a.asks.push(.SaveShot(a.clips[c].image.clone()))
+            a.aim()
+        }
+        .Clips => a.switch_to(if a.mode is .Clips { .Files } else { .Clips })
+        .Web => {
+            let typed = a.field.value.trim()
+            if !typed.is_empty() { a.asks.push(.Open(web_address(typed))); a.hide() }
+        }
+        .Escape => if a.mode is .Clips { a.switch_to(.Files) } else { a.hide() }
+        .Toggle => if a.shown { a.hide() } else { a.show(now_ns) }
+        .Hide => a.hide()
+        // Clicking elsewhere closes it, as Spotlight does.
+        .Focus(on) => if on { a.had_focus = true } else if a.had_focus {
+            a.had_focus = false
+            if now_ns > a.shown_ns + SETTLE_NS { a.hide() }
+        }
+        .Tick => a.look(now_ns)
+        .Quit => a.asks.push(.Quit)
+    }
+}
+
+/// The library's text field follows clicks but not drags, so Blink moves the selection itself.
+priv fn App.point(mut a: blink.App, kind: u32, x: f32, shift: bool, ns: u64) {
+    let ev = ui.engine.HostEvent { kind, mods: ui.engine.mac_mod_bits(ui.Mods { shift }), a: std.f32.round(x * 16.0).to_i32(), b: 0, t_ns: ns }
+    let _ = a.field.pointer_event(ui.Rect.new(0.0, 0.0, TEXT_W, TEXT_H), ev)
+}
+
+/// Whether the list part of the window is open.
+pub fn App.has_list(a: blink.App) -> bool { a.mode is .Clips || !a.field.value.trim().is_empty() }
+
+/// Tells the springs where things should be now.
+pub fn App.aim(mut a: blink.App) {
+    a.presence.to = if a.shown { 1.0 } else { 0.0 }
+    // Leaving is quicker than arriving, and never bounces.
+    a.presence.period = if a.shown { 0.32 } else { 0.16 }
+    a.presence.bounce = if a.shown { 0.22 } else { 0.0 }
+    a.height.to = if a.has_list() { BAR_H + PAD + std.num.max(a.visible_rows(), 1).to_f32() * ROW_H } else { BAR_H }
+    // The button melts into the bar while files are being searched.
+    a.side.to = if a.shown && (a.mode is .Clips || !a.has_list()) { 1.0 } else { 0.0 }
+    a.mark.to = (a.selected - a.first).to_f32() * ROW_H
+    if a.calm {
+        a.presence.snap(); a.height.snap(); a.side.snap(); a.mark.snap()
+    }
+}
+
+/// Moves everything `seconds` ahead. Returns whether anything is still moving.
+pub fn App.step(mut a: blink.App, seconds: f32) -> bool {
+    a.presence.step(seconds, 0.002)
+    a.height.step(seconds, 0.2)
+    a.side.step(seconds, 0.002)
+    a.mark.step(seconds, 0.2)
+    // Once out of sight, the next summon starts from a plain bar.
+    if !a.shown && a.presence.x <= 0.01 { a.height.snap(); a.side.x = 0.0; a.side.v = 0.0; a.mark.snap() }
+    !(a.presence.is_still() && a.height.is_still() && a.side.is_still() && a.mark.is_still())
+}
+
+pub fn App.on_screen(a: blink.App) -> bool { a.origin is .Some(_) && (a.shown || a.presence.x > 0.01) }
+
+pub fn App.alpha(a: blink.App) -> f32 { std.num.clamp(a.presence.x, 0.0, 1.0) }
+
+/// The search bar and its list, from the window's top left. It arrives a little narrow, and gives
+/// way sideways while it stretches, like a drop of water.
+pub fn App.bar_rect(a: blink.App) -> blink.Rect {
+    let squeeze = std.num.clamp(a.height.v * 0.006, -10.0, 10.0)
+    let w = WIDTH * (0.9 + 0.1 * a.presence.x) - squeeze
+    let h = std.num.max(a.height.x, BAR_H) * (0.86 + 0.14 * std.num.min(a.presence.x, 1.0))
+    blink.Rect { x: MARGIN + (WIDTH - w) / 2.0, y: MARGIN + (BAR_H - std.num.min(h, BAR_H)) / 2.0, w, h }
+}
+
+pub fn App.button_rect(a: blink.App) -> blink.Rect {
+    let bar = a.bar_rect()
+    let size = BAR_H * (0.6 + 0.4 * std.num.clamp(a.side.x, 0.0, 1.1))
+    let from = bar.x + bar.w - BAR_H
+    let to = bar.x + bar.w + BUTTON_GAP
+    blink.Rect { x: from + (to - from) * a.side.x + (BAR_H - size) / 2.0, y: MARGIN + (BAR_H - size) / 2.0, w: size, h: size }
+}
+
+/// How many result rows are on screen.
+pub fn App.visible_rows(a: blink.App) -> u64 { std.num.min(a.items.len(), VISIBLE) }

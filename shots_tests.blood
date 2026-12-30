@@ -1,0 +1,143 @@
+namespace blink
+
+test "screenshots join the history by age, once each, and leave when their file does" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.asks.clear()
+        a.now = 500u32
+        a.add_clip("typed at 500")
+        let old = blink.Shot { path: "/s/Old.png", at: 400u32 }
+        let new = blink.Shot { path: "/s/New shot.png", at: 600u32 }
+        // Already there when Blink starts: listed, but the clipboard isn't touched.
+        a.take_shots([blink.Shot { path: "/s/Old.png", at: 400u32 }], false)
+        assert a.asks.len() == 1 && a.asks[0] is .Thumb(p) && p == old.path
+        a.take_shots([blink.Shot { path: "/s/New shot.png", at: 600u32 }, blink.Shot { path: "/s/Old.png", at: 400u32 }], true)
+        assert a.asks.len() == 3 && a.asks[2] is .CopyPicture(p) && p == new.path
+        assert a.clips.len() == 3
+        assert a.clips[0].image == new.path && a.clips[1].text == "typed at 500" && a.clips[2].image == old.path
+        a.take_shots([blink.Shot { path: "/s/New shot.png", at: 600u32 }, blink.Shot { path: "/s/Old.png", at: 400u32 }], true)
+        assert a.asks.len() == 3 && a.clips.len() == 3
+        assert a.take_thumb(old.path, ui.ImageId.external(ui.ExternalSlot { raw: 1u32 }), 160.0, 100.0, 1600u32, 1000u32)
+        a.take_shots([], true)
+        assert a.clips.len() == 1 && a.asks.len() == 4 && a.asks[3] is .DropThumb(_)
+        assert !a.take_thumb(old.path, ui.ImageId.none(), 1.0, 1.0, 1u32, 1u32)
+    }
+}
+
+test "many copied texts never push a screenshot out" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.take_shots([blink.Shot { path: "/s/Keep.png", at: 0u32 }], false)
+        for i in 0..150u64 { a.add_clip("text $i") }
+        assert a.clips.len() == CLIPS + 1 && a.clips[CLIPS].image == "/s/Keep.png"
+        assert a.clips[CLIPS - 1].text == "text 50"
+    }
+}
+
+test "a screenshot can be found by name, copied, opened and saved" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.show(0)
+        a.access = .Allowed
+        a.take_shots([blink.Shot { path: "/s/Screenshot 2 at 4.26.19.png", at: 9u32 }], false)
+        a.add_clip("some words")
+        a.asks.clear()
+        a.update(.Clips, 0)
+        assert a.items.len() == 2
+        type_in(mut a, "screnshot")
+        assert a.items.len() == 1 && a.items[0].name == "Screenshot 2 at 4.26.19"
+        a.update(.Save(0), 0)
+        assert a.shown && a.asks.len() == 1 && a.asks[0] is .SaveShot(p) && p == "/s/Screenshot 2 at 4.26.19.png"
+        // Not twice, unless it failed.
+        a.note_saved("/s/Screenshot 2 at 4.26.19.png", true)
+        a.update(.Save(0), 0)
+        assert a.asks.len() == 1
+        a.note_saved("/s/Screenshot 2 at 4.26.19.png", false)
+        a.update(.Save(0), 0)
+        assert a.asks.len() == 2
+        a.update(.Open, 0)
+        assert !a.shown && a.asks[2] is .CopyPicture(_)
+        a.show(0)
+        a.update(.Clips, 0)
+        type_in(mut a, "screenshot")
+        a.update(.Reveal, 0)
+        let last = a.asks.len() - 1
+        assert a.asks[last] is .Open(p) && p == "/s/Screenshot 2 at 4.26.19.png"
+        // Text has nothing to save.
+        type_in(mut a, "words")
+        a.update(.Save(0), 0)
+        a.update(.Save(9), 0)
+        assert a.asks.len() == last + 1
+    }
+}
+
+test "the selection stays on its item when a screenshot arrives above it" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.show(0)
+        a.access = .Allowed
+        for i in 0..12u64 { a.add_clip("text $i") }
+        a.update(.Clips, 0)
+        for _i in 0..9u64 { a.update(.Down, 0) }
+        let name = a.items[a.selected].name.clone()
+        a.take_shots([blink.Shot { path: "/s/A.png", at: 9u32 }], true)
+        assert a.selected == 10 && a.items[a.selected].name == name
+        assert a.selected >= a.first && a.selected < a.first + VISIBLE
+    }
+}
+
+test "the folder lists only finished pictures, and is made when missing" {
+    provide { std.sys.MemFs } {
+        assert list_shots("/c/Shots").len() == 0
+        assert std.sys.Fs.exists("/c/Shots")?
+        for n in ["a.png", ".b.png", "notes.txt", "c.jpg"] { std.sys.Fs.write("/c/Shots/$n", [1u8])? }
+        std.sys.Fs.write("/c/Shots/empty.png", [])?
+        assert list_shots("/c/Shots").len() == 2
+    }
+}
+
+test "only pictures from before the restart are cleared" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/a.png", [1u8])?
+        std.sys.Fs.write("/s/notes.txt", [1u8])?
+        let at = list_shots("/s")[0].at
+        clear_old_shots("/s", 0u32)
+        clear_old_shots("/s", at + 30u32)
+        assert std.sys.Fs.exists("/s/a.png")?
+        clear_old_shots("/s", at + 100u32)
+        assert !std.sys.Fs.exists("/s/a.png")? && std.sys.Fs.exists("/s/notes.txt")?
+    }
+    assert boot_time("{ sec = 1798610004, usec = 790627 } Wed Dec 30 11:23:24 2026\n") == 1_798_610_004u32
+    assert boot_time("") == 0u32 && boot_time("sec = x") == 0u32 && boot_time("sec = 99999999999999") == 0u32
+}
+
+test "saving never replaces a file already in Downloads" {
+    provide { std.sys.MemFs } {
+        for d in ["/s", "/d"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write("/s/Shot at 4.26.png", [1u8, 2u8])?
+        std.sys.Fs.write("/d/Shot at 4.26.png", [9u8])?
+        assert save_shot("/s/Shot at 4.26.png", "/d")
+        assert std.sys.Fs.read("/d/Shot at 4.26.png")? == [9u8]
+        assert std.sys.Fs.read("/d/Shot at 4.26 2.png")? == [1u8, 2u8]
+        assert !save_shot("/s/missing.png", "/d")
+        assert std.sys.Fs.exists("/s/Shot at 4.26.png")?
+    }
+}
+
+test "bitmaps are read the right way up, and broken ones are refused" {
+    // Two by two, 24 bits, bottom row first: blue, green, then red, white on top.
+    let b: Vec<u8> = Vec.filled(70, 0u8)
+    b[0] = 'B'; b[1] = 'M'; b[10] = 54u8; b[14] = 40u8; b[18] = 2u8; b[22] = 2u8; b[26] = 1u8; b[28] = 24u8
+    b[54] = 255u8
+    b[58] = 255u8
+    b[64] = 255u8
+    b[65] = 255u8; b[66] = 255u8; b[67] = 255u8
+    let .Some(p) = read_bmp(b) else { assert false; return }
+    assert p.w == 2 && p.h == 2
+    assert p.rgba == [255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 255u8, 0u8, 255u8]
+    assert read_bmp(b.view_of()[0..69]) is .None
+    b[21] = 255u8
+    assert read_bmp(b) is .None
+    assert read_bmp([]) is .None
+}

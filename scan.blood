@@ -1,0 +1,85 @@
+/// Reading the disk into an index: one folder level at a time, all folders of a level at once.
+namespace blink
+
+/// Folders of generated files that nobody opens by name.
+priv const SKIPPED: [str; 6] = ["node_modules", "__pycache__", "site-packages", "DerivedData", "Pods", "bower_components"]
+
+/// Folders macOS shows as one item; what's inside isn't listed.
+priv const PACKAGES: [str; 17] = [
+    ".app", ".photoslibrary", ".musiclibrary", ".tvlibrary", ".framework", ".bundle", ".xcodeproj"
+    ".xcworkspace", ".plugin", ".kext", ".rtfd", ".pages", ".numbers", ".key", ".band", ".logicx", ".fcpbundle"
+]
+
+priv struct Folder { row: u32, path: Vec<u8> }
+priv struct Listing { names: std.bytes.Bytes, items: Vec<walk.RawDirItem> }
+
+pub fn ends_with(name: [u8], end: str) -> bool {
+    let e: [u8] = end
+    name.len() > e.len() && std.bytes.eq(name[name.len() - e.len()..name.len()], e)
+}
+
+priv fn is_package(name: [u8]) -> bool {
+    for p in PACKAGES { if ends_with(name, p) { return true } }
+    false
+}
+
+priv fn is_skipped(name: [u8]) -> bool {
+    if name.len() == 0 || name[0] == '.' { return true }
+    for c in name { if c < 32u8 { return true } }
+    for s in SKIPPED { if std.bytes.eq(name, s) { return true } }
+    false
+}
+
+/// One folder's entries. A folder that can't be read counts as empty.
+priv fn read_folder(path: [u8]) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out = Listing { names: std.bytes.Bytes.new(), items: [] }
+    let cfg = walk.RawListConfig { scan_ignore_dots: false, sort_entries: false, drop_hidden: true, want_meta: true }
+    try {
+        let dir = std.os.DirFd.open_path_bytes(path, false)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let scratch = std.bytes.Bytes.new()
+        let _ = walk.list_dir_raw(dir, cfg, { _n => true }, mut scratch, mut out.names, mut out.items)?
+    } catch {
+        std.os.Errno { .. } => { out.items.clear() }
+    }
+    out
+}
+
+/// Scans every folder in `roots`. `home` is the root whose own `Library` is left out.
+pub fn scan(roots: [str], home: str) -> blink.Index needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let ix = blink.Index {}
+    let level: Vec<Folder> = []
+    for r in roots {
+        let row = ix.add(r, NO_PARENT, .Folder, 0u32)
+        level.push(Folder { row, path: std.bytes.of_str(r) })
+    }
+    // Finder lives apart from the other apps, among system parts nobody opens.
+    let core = ix.add("/System/Library/CoreServices", NO_PARENT, .Folder, 0u32)
+    let _ = ix.add("Finder.app", core, .App, 0u32)
+    while level.len() > 0 {
+        let lists = std.tasks.par_map_dynamic(level, 4) { f => read_folder(f.path) }
+        let next: Vec<Folder> = []
+        for i in 0..level.len() {
+            let at_home = std.bytes.eq(level[i].path, home)
+            let raw = lists[i].names.view_of()
+            for it in lists[i].items {
+                let name = raw[it.off.to_u64()..(it.off + it.len).to_u64()]
+                if is_skipped(name) || (at_home && std.bytes.eq(name, "Library")) { continue }
+                let dir = it.kind is .Dir
+                let pack = is_package(name)
+                let kind: blink.Kind = if ends_with(name, ".app") { .App } else if dir && !pack { .Folder } else { .File }
+                let secs = it.meta.mtime_ns / 1_000_000_000
+                let mtime = if secs > 0 && secs < 0xFFFF_FFFF { secs.to_u32() } else { 0u32 }
+                let row = ix.add(name, level[i].row, kind, mtime)
+                if dir && !pack {
+                    let path = level[i].path.clone()
+                    path.push('/')
+                    path.push_bytes(name)
+                    next.push(Folder { row, path: move path })
+                }
+            }
+        }
+        level = move next
+    }
+    ix
+}

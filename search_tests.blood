@@ -1,0 +1,222 @@
+namespace blink
+
+priv const NOW: u32 = 1_800_000_000u32
+
+/// A small home folder: every name below sits in `/h/<folder>`.
+priv fn sample() -> blink.Index {
+    let ix = blink.Index {}
+    let root = ix.add("/h", NO_PARENT, .Folder, 0u32)
+    let docs = ix.add("Documents", root, .Folder, 0u32)
+    let taxes = ix.add("Taxes", docs, .Folder, 0u32)
+    let apps = ix.add("Applications", root, .Folder, 0u32)
+    for n in ["Safari.app", "Visual Studio Code.app", "Photo Booth.app", "Calculator.app", "WhatsApp.app", "System Settings.app"] {
+        let _ = ix.add(n, apps, .App, 0u32)
+    }
+    for n in ["Annual Report 2024.pdf", "Annual Report 2023.pdf", "resume_final.docx", "invoice-march.pdf", "holiday photo.jpg"
+        "myCoolProject.zip", "budget.xlsx", "act.txt", "hat.txt", "meeting notes.md", "safety manual.pdf"] {
+        let _ = ix.add(n, docs, .File, 0u32)
+    }
+    let _ = ix.add("invoice.pdf", taxes, .File, 0u32)
+    ix
+}
+
+priv fn top(ix: blink.Index, q: str) -> str needs { std.tasks.Tasks } {
+    let hits = search(ix, q, 5, NOW)
+    if hits.len() == 0 { return "-" }
+    std.text.from_utf8(ix.name(hits[0].row).to_vec()) ?? "?"
+}
+
+test "clean queries find the expected file first" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        assert top(ix, "safari") == "Safari.app"
+        assert top(ix, "annual report 2023") == "Annual Report 2023.pdf"
+        assert top(ix, "resume") == "resume_final.docx"
+        assert top(ix, "vsc") == "Visual Studio Code.app"
+        assert top(ix, "anrep 2024") == "Annual Report 2024.pdf"
+        assert top(ix, "cool") == "myCoolProject.zip"
+        assert top(ix, "taxes invoice") == "invoice.pdf"
+        assert top(ix, "invoice .pdf march") == "invoice-march.pdf"
+        assert top(ix, "saf") == "Safari.app"
+    }
+}
+
+test "misspelled queries still find it" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        assert top(ix, "safri") == "Safari.app"
+        assert top(ix, "sfaari") == "Safari.app"
+        assert top(ix, "anual reprot 2024") == "Annual Report 2024.pdf"
+        assert top(ix, "resmue") == "resume_final.docx"
+        assert top(ix, "calcualtor") == "Calculator.app"
+        assert top(ix, "watsap") == "WhatsApp.app"
+        assert top(ix, "invioce march") == "invoice-march.pdf"
+        assert top(ix, "bugdet") == "budget.xlsx"
+        assert top(ix, "holyday foto") == "holiday photo.jpg"
+        assert top(ix, "meetng nots") == "meeting notes.md"
+        assert top(ix, "vizual studio") == "Visual Studio Code.app"
+        assert top(ix, "setings") == "System Settings.app"
+    }
+}
+
+test "nonsense, wrong numbers and short near-misses find nothing" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        assert top(ix, "qzxwvk") == "-"
+        assert top(ix, "2022") == "-"
+        assert top(ix, "   ") == "-"
+        assert top(ix, "") == "-"
+        assert top(ix, "!!!") == "-"
+        assert top(ix, "bat") == "-"
+        // Inside "Applications": a real match, unlike "hat.txt" and "act.txt".
+        assert top(ix, "cat") == "Applications"
+        assert top(ix, "budget .pdf") == "-"
+    }
+}
+
+test "a close match hides wilder guesses" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        let apps = ix.add("/A", NO_PARENT, .Folder, 0u32)
+        let _ = ix.add("Script Editor.app", apps, .App, 0u32)
+        let hits = search(ix, "safri", 10, NOW)
+        assert hits.len() == 1
+        assert std.text.from_utf8_slice(ix.name(hits[0].row))? == "Safari.app"
+    }
+}
+
+/// The textbook version for one stretch of `k`, to check the fast one against.
+priv fn slow_distance(q: [u8], near: [u32], k: [u8], s: [u8], from: u64, to: u64) -> u64 {
+    let w = to - from + 1
+    let d: Vec<u64> = Vec.filled((q.len() + 1) * w, 0)
+    for i in 1..=q.len() { d[i * w] = d[(i - 1) * w] + extra_cost(q, i - 1).to_u64() }
+    for j in 1..w { d[j] = d[j - 1] + skip_cost(k, s, from + j - 1).to_u64() }
+    for i in 1..=q.len() {
+        for j in 1..w {
+            let c = k[from + j - 1]
+            let v = d[(i - 1) * w + j - 1] + wrong_cost(q[i - 1], near[i - 1], c).to_u64()
+            v = std.num.min(v, d[(i - 1) * w + j] + extra_cost(q, i - 1).to_u64())
+            v = std.num.min(v, d[i * w + j - 1] + skip_cost(k, s, from + j - 1).to_u64())
+            if i > 1 && j > 1 && q[i - 1] == k[from + j - 2] && q[i - 2] == c { v = std.num.min(v, d[(i - 2) * w + j - 2] + SWAP.to_u64()) }
+            d[i * w + j] = v
+        }
+    }
+    d[q.len() * w + w - 1]
+}
+
+test "typo distance equals the slow textbook answer" {
+    let x: u64 = 88_172_645_463_325_252
+    let checked: u64 = 0
+    for _r in 0..3000u64 {
+        let q: Vec<u8> = []
+        let k: Vec<u8> = []
+        let s: Vec<u8> = []
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17
+        for i in 0..(3 + x % 6) { q.push("asth".byte((x >> (i * 3 + 8)) % 4)) }
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17
+        for i in 0..(1 + x % 12) {
+            k.push("asth".byte((x >> (i * 2 + 8)) % 4))
+            s.push(if i == 0 || (x >> (i + 40)) % 4 == 0 { 1u8 } else { 0u8 })
+        }
+        let want: u64 = 9999
+        let near = near_of(q)
+        for a in 0..k.len() {
+            if s[a] == 1u8 { for b in a + 1..=k.len() { want = std.num.min(want, slow_distance(q, near, k, s, a, b)) } }
+        }
+        let (got, _) = typo_distance(q, near, k, s, 30, false)
+        assert got == std.num.min(want, 31)
+        checked += 1
+    }
+    assert checked == 3000
+}
+
+test "many rows give the same best hits as sorting everything" {
+    provide { std.tasks.PoolTasks } {
+        let ix = blink.Index {}
+        let root = ix.add("/h", NO_PARENT, .Folder, 0u32)
+        for i in 0..40_000u64 { let _ = ix.add("file report ${i}.txt", root, .File, 0u32) }
+        let target = ix.add("quarterly summary.txt", root, .File, 0u32)
+        let hits = search(ix, "quartrly sumary", 10, NOW)
+        assert hits.len() == 1 && hits[0].row == target
+        let some = search(ix, "report", 10, NOW)
+        let all = search(ix, "report", 50_000, NOW)
+        assert some.len() == 10 && all.len() == 40_000
+        for i in 0..10u64 { assert some[i].row == all[i].row }
+    }
+}
+
+test "left-out vowels find the app, not another that merely looks close" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        let apps = ix.add("/System/Applications", NO_PARENT, .Folder, 0u32)
+        for n in ["Siri.app", "Siri AI.app", "Google Chrome.app", "Clock.app", "Notes.app", "Music.app", "Messages.app"] { let _ = ix.add(n, apps, .App, NOW) }
+        let docs = ix.add("Work", apps, .Folder, 0u32)
+        for n in ["Sci-Fi Riser.wav", "checkReleaseAarMetadata", "mantel_clock_01_1k.gltf", "i18n.tsx"] { let _ = ix.add(n, docs, .File, NOW) }
+        assert top(ix, "sfri") == "Safari.app"
+        assert top(ix, "safai") == "Safari.app"
+        assert top(ix, "siri") == "Siri.app"
+        assert top(ix, "sirri") == "Siri.app"
+        assert top(ix, "chrme") == "Google Chrome.app"
+        assert top(ix, "clok") == "Clock.app"
+        assert top(ix, "mesages") == "Messages.app"
+        assert top(ix, "whtsap") == "WhatsApp.app"
+        assert top(ix, "clcltr") == "Calculator.app"
+    }
+}
+
+test "any app answers to its short name, ahead of files, also one installed later" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        let apps = ix.add("/System/Applications", NO_PARENT, .Folder, 0u32)
+        for n in ["Notes.app", "Messages.app", "Google Chrome.app", "Preview.app", "Final Cut Pro.app"] { let _ = ix.add(n, apps, .App, 0u32) }
+        let work = ix.add("Work", apps, .Folder, 0u32)
+        // Files that have the very letters typed.
+        for n in ["i18n.tsx", "nts.txt", "wtsp backup.zip", "prvw.png", "msg.txt", "fcp.md", "gchr.csv"] { let _ = ix.add(n, work, .File, NOW) }
+        assert top(ix, "nts") == "Notes.app"
+        assert top(ix, "wtsp") == "WhatsApp.app"
+        assert top(ix, "wa") == "WhatsApp.app"
+        assert top(ix, "prvw") == "Preview.app"
+        assert top(ix, "msg") == "Messages.app"
+        assert top(ix, "fcp") == "Final Cut Pro.app"
+        assert top(ix, "gchr") == "Google Chrome.app"
+        assert top(ix, "sfr") == "Safari.app"
+        // The file comes right after.
+        let hits = search(ix, "nts", 5, NOW)
+        assert std.text.from_utf8_slice(ix.name(hits[1].row))? == "nts.txt"
+        assert top(ix, "ntn") != "Notion.app"
+        let _ = ix.add("Notion.app", apps, .App, NOW)
+        assert top(ix, "ntn") == "Notion.app"
+    }
+}
+
+test "an app that only resembles the words stays below a file that has them" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        let apps = ix.add("/System/Applications", NO_PARENT, .Folder, 0u32)
+        let docs = ix.add("Work", apps, .Folder, 0u32)
+        for n in ["TextEdit.app", "Xcode.app", "Python Launcher.app"] { let _ = ix.add(n, apps, .App, 0u32) }
+        for n in ["test.txt", "plan.txt"] { let _ = ix.add(n, docs, .File, 0u32) }
+        assert top(ix, "test") == "test.txt"
+        assert top(ix, "plan") == "plan.txt"
+        assert top(ix, "textedti") == "TextEdit.app"
+        // At most three guessed apps go above the files.
+        for n in ["Pages.app", "Photos.app", "Podcasts.app", "Phrases.app", "Props.app"] { let _ = ix.add(n, apps, .App, 0u32) }
+        let _ = ix.add("ps.txt", docs, .File, 0u32)
+        let hits = search(ix, "ps", 10, NOW)
+        assert ix.rows[hits[2].row.to_u64()].kind is .App
+        assert std.text.from_utf8_slice(ix.name(hits[3].row))? == "ps.txt"
+    }
+}
+
+priv fn fits(q: str, name: str) -> bool {
+    let k: Vec<u8> = []
+    let s: Vec<u8> = []
+    let _ = push_key(name, mut k, mut s)
+    short_name(std.bytes.of_str(q), k, s) is .Some(_)
+}
+
+test "short names need every letter, in order, from the start of a word" {
+    assert fits("nts", "Notes") && fits("ps", "Adobe Photoshop") && fits("clcltr", "Calculator") && fits("gchr", "Google Chrome")
+    assert !fits("nst", "Notes") && !fits("ts", "Notes") && !fits("ntsx", "Notes")
+    assert !fits("station", "System Information") && !fits("n", "Notes") && !fits("notesnotes", "Notes")
+}
