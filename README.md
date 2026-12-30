@@ -8,6 +8,12 @@ Needs macOS 26 or later.
 
 The files and clipboard items shown here are made-up examples.
 
+**Liquid Glass:** the colours behind the window show through.
+
+<img src="images/glass.png" width="700" alt="Blink over a colourful background, which shows through its glass window">
+
+The rest were taken without a background, so the glass looks black.
+
 **Typos still work:** `safri` finds Safari.
 
 <img src="images/typo.png" width="700" alt="Typing safri in Blink shows Safari first">
