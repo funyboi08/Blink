@@ -11,6 +11,18 @@ set -eu
 
 fail() { echo "Blink: $1" >&2; exit 1; }
 
+# Downloads address $1 to file $2. A slow or dropped connection gets three tries; a missing file gets one.
+get() {
+    for try in 1 2 3; do
+        code=0
+        curl -fL --progress-bar --connect-timeout 20 --speed-limit 1000 --speed-time 20 -o "$2" "$1" || code=$?
+        [ "$code" != 0 ] || return 0
+        [ "$code" != 22 ] || return 1
+        [ "$try" = 3 ] || echo "Trying again..."
+    done
+    return 1
+}
+
 main() {
     [ "$(uname -s)" = Darwin ] || fail "this app is only for macOS."
     [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] || fail "this download needs a Mac with Apple silicon (M1 or later)."
@@ -29,8 +41,8 @@ main() {
     trap 'exit 1' HUP INT TERM
 
     echo "Downloading Blink..."
-    curl -fsSL -o "$tmp/Blink.zip" "$from/Blink.zip" || fail "the download failed. Nothing was changed."
-    curl -fsSL -o "$tmp/Blink.zip.sha256" "$from/Blink.zip.sha256" || fail "the download failed. Nothing was changed."
+    get "$from/Blink.zip" "$tmp/Blink.zip" || fail "the download failed. Nothing was changed."
+    get "$from/Blink.zip.sha256" "$tmp/Blink.zip.sha256" || fail "the download failed. Nothing was changed."
     (cd "$tmp" && shasum -a 256 -c Blink.zip.sha256 >/dev/null 2>&1) || fail "the download is damaged. Nothing was changed."
     ditto -x -k "$tmp/Blink.zip" "$tmp/new"
     codesign --verify --strict "$tmp/new/Blink.app" 2>/dev/null || fail "the app is damaged. Nothing was changed."
