@@ -128,3 +128,7 @@ Pehle chalta hua Blink band karo (Cmd+Q). Naya build daalne par macOS folders au
 - `shots.blood`: screenshots ka folder, chhoti photos, save aur safai
 - `native.blood`: Liquid Glass, clipboard, dictionary aur document index ke macOS calls
 - `main.blood`, `bundle.blood`: app chalana, `Blink.app` banana, login item
+
+## License
+
+[MIT](LICENSE)
