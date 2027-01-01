@@ -161,7 +161,7 @@ priv fn draw_row(a: blink.App, i: u64, mut v: ui.View<blink.Msg>) {
         } else if it.clip is .Some(_) {
             let link = it.name.starts_with("http://") || it.name.starts_with("https://")
             v.system_symbol("icon", if link { "link" } else { "text.alignleft" }, 32.0, 17.0, 1u8, .Color { color: a.shade(0.75) })
-        } else if it.web { v.system_symbol("icon", "globe", 32.0, 20.0, 1u8, .Color { color: a.shade(0.75) })
+        } else if it.web && it.icon.is_empty() { v.system_symbol("icon", "globe", 32.0, 20.0, 1u8, .Color { color: a.shade(0.75) })
         } else if !it.symbol.is_empty() { v.system_symbol("icon", it.symbol, 32.0, 20.0, 1u8, .Color { color: a.shade(0.75) })
         } else { v.icon("icon", if it.icon.is_empty() { it.path } else { it.icon }, ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: .File, tint: .Native {} }) }
         v.col("words", ui.Box { gap: 1.0 }) { mut v =>

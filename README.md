@@ -114,8 +114,10 @@ Pehle apps, phir settings ke pages, phir files aur folders. Settings ka page sab
 - bina vowels: `nts` Notes, `sfri` Safari, `clndr` Calendar
 - shabdon ke pehle letters: `vsc` Visual Studio Code
 
-Do baatein:
+Kuch baatein:
 
+- Ek shabd ke naam wali app pehle aati hai jab uske aakhri ek-do letters hi baaki hon: `find` par Finder (phir Find My), `photo` par Photos (phir Photo Booth).
+- Likhe hue naam ki koi cheez na mile, toh default browser mein search karne ki row sabse achhe andaaze ke theek neeche aati hai, aur andaaza bhi na ho toh sabse upar. Warna woh pehli screen ke aakhir mein rehti hai. Search Google par hoti hai.
 - Chhote naam se zyada se zyada 3 apps files ke upar aati hain, taaki files chhup na jaayein.
 - Poora shabd likho (jaise `test` ya `plan`) aur us naam ki file ho, toh sirf milti-julti app uske upar nahi aati. Jis app ke naam mein wahi shabd ho, woh upar hi rehti hai.
 

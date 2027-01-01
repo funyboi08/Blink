@@ -116,3 +116,32 @@ test "with no file to show, Enter searches the web, and Cmd+B always does" {
         assert a.items[a.selected].web
     }
 }
+
+test "the web comes right after the best guess when no name has the words" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        a.browser = "/Applications/Google Chrome.app"
+        type_in(mut a, "reprot")
+        assert a.items.len() == 21 && a.items[1].web && !a.items[0].web && a.selected == 0
+        assert a.items[1].name == "Search for \"reprot\" in Google Chrome" && a.items[1].icon == a.browser
+        // Cmd+Enter on it opens the address too, and never shows the browser in Finder.
+        a.update(.Down, 0)
+        a.update(.Reveal, 0)
+        assert a.asks[0] is .Open(p) && p == "https://www.google.com/search?q=reprot"
+    }
+}
+
+test "documents that only contain the words come after the web, which stays chosen" {
+    provide { std.tasks.PoolTasks } {
+        let a = sample_app()
+        type_in(mut a, "qzxwvk")
+        a.take_found("qzxwvk", ["/Users/me/Documents/a.txt", "/Users/me/Documents/b.txt"], "")
+        assert a.items.len() == 3 && a.items[0].web && a.selected == 0
+        a.update(.Down, 0)
+        a.refresh(true)
+        assert a.selected == 1 && a.items[1].name == "a.txt"
+        // Typing anew starts from the top.
+        a.refresh(false)
+        assert a.selected == 0
+    }
+}

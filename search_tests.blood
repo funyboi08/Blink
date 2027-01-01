@@ -220,3 +220,19 @@ test "short names need every letter, in order, from the start of a word" {
     assert !fits("nst", "Notes") && !fits("ts", "Notes") && !fits("ntsx", "Notes")
     assert !fits("station", "System Information") && !fits("n", "Notes") && !fits("notesnotes", "Notes")
 }
+
+test "an app called by one word comes before one that merely starts with it" {
+    provide { std.tasks.PoolTasks } {
+        let ix = sample()
+        let apps = ix.add("/System/Applications", NO_PARENT, .Folder, 0u32)
+        // Changed just now, which mustn't matter for apps.
+        for n in ["FindMy.app", "App Store.app"] { let _ = ix.add(n, apps, .App, NOW) }
+        for n in ["Finder.app", "Photos.app", "Apps.app"] { let _ = ix.add(n, apps, .App, 0u32) }
+        for q in ["f", "fi", "fin", "find", "finde", "finder"] { assert top(ix, q) == "Finder.app" }
+        for q in ["findm", "find m", "find my", "findmy"] { assert top(ix, q) == "FindMy.app" }
+        assert top(ix, "photo") == "Photos.app"
+        assert top(ix, "photo b") == "Photo Booth.app"
+        // Three letters are too few to tell.
+        assert top(ix, "app") == "App Store.app"
+    }
+}

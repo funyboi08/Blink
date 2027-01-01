@@ -134,6 +134,19 @@ shareable extern service Files {
     @objc("arrayWithObject:")
     fn array_of(c: Obj, item: Obj) -> Obj;
 
+    @objc_class("NSWorkspace")
+    fn workspace_class() -> Obj;
+    @objc("sharedWorkspace")
+    fn shared_workspace(c: Obj) -> Obj;
+    @objc_class("NSURL")
+    fn url_class() -> Obj;
+    @objc("URLWithString:")
+    fn url_from(c: Obj, text: Obj) -> Option<Obj>;
+    @objc("URLForApplicationToOpenURL:")
+    fn app_for(workspace: Obj, url: Obj) -> Option<Obj>;
+    @objc("path")
+    fn path_of(url: Obj) -> Option<Obj>;
+
     /// The dictionary's entry for a word, as plain text.
     fn define(book: Option<Obj>, text: Obj, move span: Span) -> Option<Obj> = "DCSCopyTextDefinition";
     /// macOS's own index of what's inside files.
@@ -200,6 +213,15 @@ pub fn read_pane(path: str) -> Option<blink.Pane> needs { Files } {
         }
     }
     .Some(move out)
+}
+
+/// The app that macOS opens web pages with, or nothing.
+pub fn default_browser() -> str needs { Files } {
+    let pool = Files.pool_push()
+    defer Files.pool_pop(pool)
+    let .Some(url) = Files.url_from(Files.url_class(), Files.string_from(Files.string_class(), c"https://www.google.com")) else { return "" }
+    let .Some(app) = Files.app_for(Files.shared_workspace(Files.workspace_class()), url) else { return "" }
+    read_text(Files.path_of(app))
 }
 
 /// What the Mac's dictionary says about `word`, or nothing.

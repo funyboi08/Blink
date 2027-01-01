@@ -55,7 +55,7 @@ pub struct Item {
     pub kind: blink.Kind
     /// Its number in `App.clips`, when it's a copied text.
     pub clip: Option<u64> = .None
-    /// The web search; `path` is its address.
+    /// The web search; `path` is its address and `icon` the browser.
     pub web: bool = false
     /// The row that opens the clipboard permission.
     pub setup: bool = false
@@ -99,6 +99,8 @@ pub struct App {
     pub panes: blink.Panes = blink.Panes {}
     /// Numbers are written 12,34,567 here.
     pub lakhs: bool = false
+    /// The app that opens web pages, or empty when macOS names none.
+    pub browser: str = ""
     /// When to look inside files and in the dictionary, or 0.
     pub look_ns: u64 = 0
     /// What the last such look was for, and what it found.
@@ -291,26 +293,31 @@ pub fn App.refresh(mut a: blink.App, keep_row: bool) needs { std.tasks.Tasks } {
         a.aim()
         return
     }
-    a.list_files()
-    for i in 0..a.items.len() { if !old.is_empty() && a.items[i].path == old { a.selected = i; break } }
-    a.add_web(old)
+    let at = a.list_files()
+    let kept = for i in 0..a.items.len() { if !old.is_empty() && a.items[i].path == old { a.selected = i; break true } } else { false }
+    a.add_web(at, old, kept)
     a.follow()
     a.aim()
 }
 
 /// Everything `App.field` may mean, best first. Apps come before files, as they're wanted most. A
-/// page of System Settings comes before both only when its whole name was typed.
-priv fn App.list_files(mut a: blink.App) needs { std.tasks.Tasks } {
+/// page of System Settings comes before both only when its whole name was typed. Returns where the
+/// web search belongs: at the end of the first screen, but right after the best guess when nothing
+/// has the typed words in its name, and on top when there's no guess either.
+priv fn App.list_files(mut a: blink.App) -> u64 needs { std.tasks.Tasks } {
     let typed = a.field.value.trim().clone()
-    if typed.is_empty() { return }
+    if typed.is_empty() { return 0 }
     if answer(typed, a.lakhs) is .Some(x) {
         a.items.push(blink.Item {
             name: x.line.clone(), place: "${if x.units { "Conversion" } else { "Calculator" }}  ·  Enter copies ${x.result}", path: "", kind: .File
             symbol: if x.units { "arrow.left.arrow.right" } else { "equal" }, copies: x.result.clone()
         })
     }
+    // A sum or a meaning is an answer, not a guess.
+    let real = a.items.len() > 0
     let looked = a.found_for == typed
     if looked && !a.meaning.is_empty() { a.add_meaning() }
+    real = real || a.items.len() > 0
     let key: Vec<u8> = []
     let starts: Vec<u8> = []
     let _ = push_key(typed, mut key, mut starts)
@@ -320,7 +327,9 @@ priv fn App.list_files(mut a: blink.App) needs { std.tasks.Tasks } {
     let sure: u64 = 0
     let apps: u64 = 0
     let named = false
+    for s in spots { if s.how != .PageLike { real = true } }
     for i in 0..hits.len() {
+        if hits[i].fit != .Guess { real = true }
         if a.index.rows[hits[i].row.to_u64()].kind is .App {
             if apps == i { apps += 1; if sure == i && hits[i].fit is .Sure { sure += 1 } }
             if is_same_name(row_key(a.index, hits[i].row), key) { same = true }
@@ -343,7 +352,13 @@ priv fn App.list_files(mut a: blink.App) needs { std.tasks.Tasks } {
     a.add_hits(hits, apps + 2, apps + 4)
     if named { a.add_spots(spots, .Word, 3) }
     a.add_hits(hits, apps + 4, hits.len())
-    if !looked { return }
+    let guesses = a.items.len()
+    if looked { a.add_found(typed) }
+    if real { std.num.min(a.items.len(), VISIBLE - 1) } else { std.num.min(guesses, 1) }
+}
+
+/// Adds the documents that have `typed` inside them.
+priv fn App.add_found(mut a: blink.App, typed: str) {
     for p in a.found {
         let known = false
         for it in a.items { if it.path == p { known = true } }
@@ -429,16 +444,25 @@ pub fn App.take_panes(mut a: blink.App, move panes: blink.Panes, lakhs: bool) ne
     a.refresh(true)
 }
 
-/// Offers the web after the files, but always on the first screen; alone when no file fits.
-priv fn App.add_web(mut a: blink.App, old: str) {
+/// The browser's name as the Dock shows it, or nothing.
+priv fn App.browser_name(a: blink.App) -> str {
+    if !a.browser.ends_with(".app") { return "" }
+    stem(a.browser)
+}
+
+/// Offers the web as row `at`. `kept` tells whether the selected row is the one from before, `old`.
+priv fn App.add_web(mut a: blink.App, at: u64, old: str, kept: bool) {
     let typed = a.field.value.trim()
     if typed.is_empty() || a.index.len() == 0 { return }
-    let at = std.num.min(a.items.len(), VISIBLE - 1)
     let address = web_address(typed)
     let again = address == old
-    let row = blink.Item { name: "Search the web for \"$typed\"", place: "Google  ·  Cmd+B", path: move address, kind: .File, web: true }
+    let browser = a.browser_name()
+    let row = blink.Item {
+        name: if browser.is_empty() { "Search the web for \"$typed\"" } else { "Search for \"$typed\" in $browser" }
+        place: "Google  ·  Cmd+B", path: move address, kind: .File, web: true, icon: if browser.is_empty() { "" } else { a.browser.clone() }
+    }
     a.items.insert(at, move row) catch { std.NotFound { .. } => return }
-    if again { a.selected = at } else if a.selected >= at && a.items.len() > at + 1 { a.selected += 1 }
+    if again { a.selected = at } else if kept && a.selected >= at { a.selected += 1 }
 }
 
 priv fn App.follow(mut a: blink.App) {

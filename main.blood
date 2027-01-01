@@ -22,7 +22,7 @@ pub fn wall_seconds() -> u32 needs { std.sys.Clock } {
 /// Prints the list the window would show, and how long that takes.
 priv fn find_once(words: [str]) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.sys.Host, Files } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? "/"
-    let a = blink.App { home: home.clone(), now: wall_seconds() }
+    let a = blink.App { home: home.clone(), now: wall_seconds(), browser: default_browser() }
     a.take_panes(read_panes(), counts_in_lakhs())
     let t0 = std.perf.now_ns()
     a.take_index(scan(find_roots(home), home), t0)
@@ -45,8 +45,8 @@ priv fn find_once(words: [str]) needs { std.tasks.Tasks, std.os.Libc, walk.Darwi
 /// How many files are listed for what's inside them.
 priv const INSIDE: u64 = 8
 
-/// What the background task sends back: the files, and whether macOS is in dark mode.
-priv struct Scan { index: blink.Index, dark: bool }
+/// What the background task sends back: the files, whether macOS is in dark mode, and the browser.
+priv struct Scan { index: blink.Index, dark: bool, browser: str }
 
 /// The setting is missing altogether in light mode.
 priv fn is_dark_mode() -> bool needs { std.sys.Process } {
@@ -133,7 +133,7 @@ priv fn run_app(hidden: bool) -> u8 needs { Cocoa, Files, ui.WindowHost, std.tas
         // folder, and nothing else should wait for that.
         let scanner: std.tasks.Task<(), std.tasks.NoError> = fork {
             while try { let _ = rounds.recv()?; true } catch { std.sync.ChannelClosed { .. } => false } {
-                let _ = scans.try_send(Scan { index: scan(roots, home), dark: is_dark_mode() })
+                let _ = scans.try_send(Scan { index: scan(roots, home), dark: is_dark_mode(), browser: default_browser() })
             }
         }
         let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -271,6 +271,7 @@ priv fn window_loop(home: str, jobs: std.sync.Channel<blink.Ask>, rounds: std.sy
                 if glass is .Some(g) { g.paint(app.dark) }
                 let _ = r.with_window(ui.app.MAIN) { mut sh => { let _ = sh.set_glass(app.backing()) } }
             }
+            app.browser = got.browser.clone()
             app.take_index(move got.index, std.perf.now_ns())
             r.invalidate(ui.app.MAIN)
         }

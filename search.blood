@@ -82,6 +82,14 @@ priv fn folder_words(ix: blink.Index, terms: [blink.Term]) -> Vec<u8> {
     out
 }
 
+/// An app called by one word is likelier meant than one whose first word merely starts the same:
+/// "find" is Finder before Find My, and "photo" is Photos before Photo Booth. Three letters say too
+/// little for that, so there it only settles a tie.
+priv fn one_word_score(typed: u64, key: [u8], starts: [u8]) -> i32 {
+    for i in 1..key.len() { if starts[i] == 1u8 { return PREFIX } }
+    if typed >= 4 && key.len() <= typed + 2 { NEARLY } else { PREFIX + 1 }
+}
+
 priv fn row_score(ix: blink.Index, i: u64, terms: [blink.Term], folders: [u8], now: u32) -> Option<blink.Hit> {
     let r = ix.rows[i]
     if r.parent == NO_PARENT { return .None }
@@ -96,6 +104,7 @@ priv fn row_score(ix: blink.Index, i: u64, terms: [blink.Term], folders: [u8], n
             (if has_ending(ix.name(i.to_u32()), term.key.view_of()) { 850 } else { 0 }, 0)
         } else { term_score(term, key_view(ix, r), starts_view(ix, r), r.mask) }
         if s > 0 { named = true }
+        if s == PREFIX && r.kind is .App { s = one_word_score(term.key.len(), key_view(ix, r), starts_view(ix, r)) }
         if s < FOLDER_HIT && !term.ending && folders.len() > 0 && (folders[r.parent.to_u64()] >> t.to_u8()) & 1u8 == 1u8 {
             s = FOLDER_HIT
             wrong = 0

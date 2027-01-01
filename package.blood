@@ -20,6 +20,7 @@ Package {
             "writeToFile:atomically:", "dataForType:", "setData:forType:", "clearContents", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop"
             "UTF8String", "NSBundle", "bundleWithPath:", "bundleIdentifier", "objectForInfoDictionaryKey:", "pathsForResourcesOfType:inDirectory:"
             "NSDictionary", "dictionaryWithContentsOfFile:", "objectForKey:", "allKeys", "count", "objectAtIndex:", "NSArray", "arrayWithObject:"
+            "NSWorkspace", "sharedWorkspace", "NSURL", "URLWithString:", "URLForApplicationToOpenURL:", "path"
             "DCSCopyTextDefinition", "MDQueryCreate", "MDQuerySetSearchScope", "MDQueryExecute", "MDQueryGetResultCount"
             "MDQueryGetResultAtIndex", "MDItemCopyAttribute", "CFRelease"
         ]

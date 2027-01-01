@@ -7,7 +7,9 @@ pub const MAX_TYPO_LEN: u64 = 32
 
 pub const WHOLE: i32 = 1000
 priv const STEM: i32 = 950
-priv const PREFIX: i32 = 900
+pub const PREFIX: i32 = 900
+/// An app's one-word name with only its last letter or two still to type.
+pub const NEARLY: i32 = 960
 pub const WORD: i32 = 800
 priv const PIECES: i32 = 650
 pub const MIDDLE: i32 = 600
